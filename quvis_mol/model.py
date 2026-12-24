@@ -4106,10 +4106,90 @@ class QuantumVisionLLM(nn.Module):
             logger.warning("load_in_4bit=True requires CUDA; disabling 4-bit quantization on non-CUDA device.")
             use_4bit = False
             cfg.load_in_4bit = False
+        if use_4bit and getattr(hf_cfg, "quantization_config", None) is not None:
+            logger.info(
+                "Backbone %s is already pre-quantized (%s); skipping redundant bitsandbytes 4-bit config.",
+                cfg.llm_name,
+                type(hf_cfg.quantization_config).__name__,
+            )
+            use_4bit = False
+            cfg.load_in_4bit = False
+
+        # Build an exact single-GPU device_map.
+        # For Qwen4Moe with PLE (38.15 GiB ngram_embedding), transformers' `device_map="auto"`
+        # has a single-GPU bug (`next_device in gpus` is False on 1-GPU machines!) that puts the
+        # 38 GiB table on GPU 0 and spills layers 26..39 to CPU. Omitting ONLY `ngram_embedding`
+        # from the dict mirrors transformers' `_no_placement_params` escape: 100% of the 40 LM
+        # layers stay on GPU 0 (~61-66 GiB) while `ngram_embedding.weight` stays permanently on
+        # CPU with ZERO AlignDevicesHook GPU-copy overhead!
+        def _build_single_gpu_device_map(model_cfg: Any, dev_id: int) -> Dict[str, Any]:
+            tcfg = getattr(model_cfg, "text_config", model_cfg)
+            ple_ids = list(getattr(tcfg, "ple_layer_ids", None) or [])
+            if not ple_ids:
+                return {"": dev_id}
+            ple_zero = {int(lid) - 1 for lid in ple_ids if int(lid) >= 1}
+            n_layers = int(getattr(tcfg, "num_hidden_layers", 0))
+            if n_layers <= 0 or not ple_zero:
+                return {"": dev_id}
+            # Determine prefix (`model.language_model` for VLMs, `model` for text-only CausalLM)
+            lm_pref = "model.language_model" if hasattr(model_cfg, "text_config") else "model"
+            dm: Dict[str, Any] = {
+                "lm_head": dev_id,
+                f"{lm_pref}.embed_tokens": dev_id,
+                f"{lm_pref}.rotary_emb": dev_id,
+                f"{lm_pref}.hyper_connection_mixer": dev_id,
+                f"{lm_pref}.norm": dev_id,
+            }
+            if hasattr(model_cfg, "text_config"):
+                dm["model.visual"] = dev_id
+            for idx_l in range(n_layers):
+                if idx_l not in ple_zero:
+                    dm[f"{lm_pref}.layers.{idx_l}"] = dev_id
+                else:
+                    lpref = f"{lm_pref}.layers.{idx_l}"
+                    for sub in (
+                        "self_attn",
+                        "linear_attn",
+                        "mlp",
+                        "attn_hyper_connection",
+                        "mlp_hyper_connection",
+                        "input_layernorm",
+                        "post_attention_layernorm",
+                    ):
+                        dm[f"{lpref}.{sub}"] = dev_id
+                    for ple_sub in (
+                        "key_proj",
+                        "value_proj",
+                        "norm_key",
+                        "norm_query",
+                        "norm_conv",
+                        "conv1d",
+                    ):
+                        dm[f"{lpref}.ple.{ple_sub}"] = dev_id
+                    for buf_name in (
+                        "layer_multipliers",
+                        "ngram_heads_vocab_sizes",
+                        "ngram_heads_offsets",
+                    ):
+                        dm[f"{lpref}.ple.ple_embedding.{buf_name}"] = dev_id
+                    # Deliberately omit `{lpref}.ple.ple_embedding.ngram_embedding`!
+            return dm
+
+        single_gpu_dm: Optional[Dict[str, Any]] = None
+        if torch.cuda.is_available():
+            dev_idx = torch.cuda.current_device()
+            total_gib = torch.cuda.get_device_properties(dev_idx).total_memory / (1024 ** 3)
+            # Only omit Qwen4's 38 GiB PLE table from GPU when VRAM < 140 GiB (fits natively on B200)
+            if total_gib < 140.0:
+                single_gpu_dm = _build_single_gpu_device_map(hf_cfg, dev_idx)
+            else:
+                single_gpu_dm = {"": dev_idx}
 
         def _load_pretrained(cls_choice: Any, **load_kwargs: Any) -> nn.Module:
             try:
                 return cls_choice.from_pretrained(cfg.llm_name, **load_kwargs)
+            except torch.OutOfMemoryError:
+                raise
             except Exception as err:
                 if cls_choice is not AutoModelForCausalLM:
                     logger.warning(
@@ -4117,11 +4197,38 @@ class QuantumVisionLLM(nn.Module):
                         cls_choice.__name__,
                         err,
                     )
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
                     return AutoModelForCausalLM.from_pretrained(cfg.llm_name, **load_kwargs)
                 raise
 
+        def _prepare_base_for_lora(base_mod: nn.Module) -> None:
+            """Freeze base weights & enable grad checkpointing WITHOUT upcasting 3D MoE experts
+            or 38 GiB CPU PLE tables to fp32 (which peft.prepare_model_for_kbit_training does!)."""
+            for p in base_mod.parameters():
+                p.requires_grad = False
+                # Only cast tiny 1D fp16 norms for fp16 GradScaler stability; keep bf16 & 2D/3D weights intact
+                if p.ndim == 1 and p.dtype == torch.float16 and p.__class__.__name__ != "Params4bit":
+                    p.data = p.data.to(torch.float32)
+            base_mod.config.use_cache = False
+            if getattr(base_mod.config, "text_config", None) is not None:
+                base_mod.config.text_config.use_cache = False
+            if cfg.gradient_checkpointing:
+                gc_kwargs = {"use_reentrant": False}
+                if hasattr(base_mod, "activation_checkpointing_enable"):
+                    try:
+                        base_mod.activation_checkpointing_enable(activation_checkpointing_kwargs=gc_kwargs)
+                    except TypeError:
+                        base_mod.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gc_kwargs)
+                else:
+                    try:
+                        base_mod.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gc_kwargs)
+                    except TypeError:
+                        base_mod.gradient_checkpointing_enable()
+                if hasattr(base_mod, "enable_input_require_grads"):
+                    base_mod.enable_input_require_grads()
+
         if use_4bit:
-            from peft import prepare_model_for_kbit_training  # type: ignore
             from transformers import BitsAndBytesConfig  # type: ignore
 
             compute_dtype = dtype if dtype in (torch.bfloat16, torch.float16) else (
@@ -4132,51 +4239,38 @@ class QuantumVisionLLM(nn.Module):
                 bnb_4bit_quant_type="nf4",
                 bnb_4bit_use_double_quant=True,
                 bnb_4bit_compute_dtype=compute_dtype,
+                llm_int8_enable_fp32_cpu_offload=True,
+                llm_int8_skip_modules=["visual", "vision_tower", "ple"],
             )
-            dev_idx = torch.cuda.current_device()
-            base = _load_pretrained(
-                loader_cls,
-                quantization_config=bnb_cfg,
-                device_map={"": dev_idx},
-                trust_remote_code=True,
-            )
+            load_kw: Dict[str, Any] = {
+                "quantization_config": bnb_cfg,
+                "torch_dtype": compute_dtype,
+                "device_map": single_gpu_dm if single_gpu_dm is not None else "auto",
+                "trust_remote_code": True,
+            }
+            base = _load_pretrained(loader_cls, **load_kw)
             if cfg.drop_vision_tower:
                 cls._drop_vision_tower(base)
-            base.config.use_cache = False
-            if getattr(base.config, "text_config", None) is not None:
-                base.config.text_config.use_cache = False
-            gc_kwargs = {"use_reentrant": False} if cfg.gradient_checkpointing else None
-            try:
-                base = prepare_model_for_kbit_training(
-                    base,
-                    use_gradient_checkpointing=cfg.gradient_checkpointing,
-                    gradient_checkpointing_kwargs=gc_kwargs,
-                )
-            except TypeError:
-                base = prepare_model_for_kbit_training(
-                    base,
-                    use_gradient_checkpointing=cfg.gradient_checkpointing,
-                )
+                import gc as _gc
+                _gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            _prepare_base_for_lora(base)
         else:
-            base = _load_pretrained(
-                loader_cls,
-                torch_dtype=dtype,
-                trust_remote_code=True,
-            )
+            load_kw = {
+                "torch_dtype": dtype,
+                "trust_remote_code": True,
+            }
+            if single_gpu_dm is not None:
+                load_kw["device_map"] = single_gpu_dm
+            base = _load_pretrained(loader_cls, **load_kw)
             if cfg.drop_vision_tower:
                 cls._drop_vision_tower(base)
-            base.config.use_cache = False
-            if getattr(base.config, "text_config", None) is not None:
-                base.config.text_config.use_cache = False
-            if cfg.gradient_checkpointing:
-                try:
-                    base.gradient_checkpointing_enable(
-                        gradient_checkpointing_kwargs={"use_reentrant": False}
-                    )
-                except TypeError:
-                    base.gradient_checkpointing_enable()
-                if hasattr(base, "enable_input_require_grads"):
-                    base.enable_input_require_grads()
+                import gc as _gc
+                _gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            _prepare_base_for_lora(base)
 
         peft_model, resolved_targets = cls._wrap_with_lora(base, cfg)
         return peft_model, tokenizer, resolved_targets
@@ -4199,21 +4293,31 @@ class QuantumVisionLLM(nn.Module):
         except Exception as exc:
             logger.debug("Skipping prefix_scale auto-calibration: %s", exc)
 
-    def _find_large_ple_ngram_owner(self) -> Optional[Tuple[nn.Module, nn.Module]]:
-        """Detect Qwen4Moe large CPU-resident `ple.ple_embedding.ngram_embedding` (>50M params)."""
+    def _llm_has_device_map(self) -> bool:
+        """Return True if `self.llm` was dispatched via HuggingFace `device_map` (do not overwrite with `.to()`)."""
         if self.llm is None:
-            return None
-        backbone, _ = self._get_backbone_and_lm_head()
-        if backbone is None:
-            return None
-        ple = getattr(backbone, "ple", None)
-        ple_emb = getattr(ple, "ple_embedding", None) if ple is not None else None
-        ngram = getattr(ple_emb, "ngram_embedding", None) if ple_emb is not None else None
-        if isinstance(ngram, nn.Module):
-            w = getattr(ngram, "weight", None)
-            if isinstance(w, torch.Tensor) and w.numel() > 50_000_000:
-                return ple_emb, ngram
-        return None
+            return False
+        for obj in (
+            self.llm,
+            getattr(self.llm, "base_model", None),
+            getattr(getattr(self.llm, "base_model", None), "model", None),
+        ):
+            if obj is not None and getattr(obj, "hf_device_map", None) is not None:
+                return True
+        return False
+
+    def _find_large_ple_ngram_owners(self) -> List[Tuple[nn.Module, str, nn.Module]]:
+        """Detect ALL Qwen4Moe large CPU-resident `*.ple_embedding.ngram_embedding` modules (>50M params)."""
+        found: List[Tuple[nn.Module, str, nn.Module]] = []
+        if self.llm is None:
+            return found
+        for mod in self.llm.modules():
+            ngram = getattr(mod, "ngram_embedding", None)
+            if isinstance(ngram, nn.Module):
+                w = getattr(ngram, "weight", None)
+                if isinstance(w, torch.Tensor) and w.numel() > 50_000_000:
+                    found.append((mod, "ngram_embedding", ngram))
+        return found
 
     @staticmethod
     def _extract_target_device(*args: Any, **kwargs: Any) -> Optional[torch.device]:
@@ -4230,8 +4334,9 @@ class QuantumVisionLLM(nn.Module):
             return None
 
     def to(self, *args: Any, **kwargs: Any) -> "QuantumVisionLLM":
-        """Device transfer safe for 4-bit bitsandbytes QLoRA and Qwen4 CPU-resident PLE n-gram tables."""
-        if self.cfg.load_in_4bit and self.llm is not None:
+        """Device transfer safe for 4-bit bitsandbytes QLoRA, HF `device_map="auto"`,
+        and Qwen4 CPU-resident PLE n-gram tables."""
+        if self.llm is not None and (self.cfg.load_in_4bit or self._llm_has_device_map()):
             self.packer.to(*args, **kwargs)
             if self.bridge is not None:
                 self.bridge.to(*args, **kwargs)
@@ -4242,29 +4347,29 @@ class QuantumVisionLLM(nn.Module):
                 self.uncertainty_loss.to(*args, **kwargs)
             return self
 
-        # Keep Qwen4's huge >50M-param PLE n-gram table pinned on CPU when GPU memory < 140 GiB
+        # Keep Qwen4's huge >50M-param PLE n-gram tables pinned on CPU when GPU memory < 140 GiB
         target_dev = self._extract_target_device(*args, **kwargs)
-        pin_ngram_cpu = False
-        ngram_owner: Optional[Tuple[nn.Module, nn.Module]] = None
+        ngram_owners: List[Tuple[nn.Module, str, nn.Module]] = []
         if target_dev is not None and target_dev.type == "cuda" and torch.cuda.is_available():
             dev_idx = target_dev.index if target_dev.index is not None else torch.cuda.current_device()
             total_mem_bytes = torch.cuda.get_device_properties(dev_idx).total_memory
             if total_mem_bytes < 140 * (1024 ** 3):
-                ngram_owner = self._find_large_ple_ngram_owner()
-                pin_ngram_cpu = ngram_owner is not None
+                ngram_owners = self._find_large_ple_ngram_owners()
 
-        if pin_ngram_cpu and ngram_owner is not None:
-            ple_emb, ngram_mod = ngram_owner
-            logger.info(
-                "Keeping large PLE ngram_embedding (%d params) pinned on CPU for %s (<140 GiB VRAM).",
-                ngram_mod.weight.numel(),
-                target_dev,
-            )
-            ple_emb.ngram_embedding = None  # type: ignore[assignment]
+        if ngram_owners:
+            for owner, attr, ngram_mod in ngram_owners:
+                logger.info(
+                    "Keeping large PLE %s (%d params) pinned on CPU for %s (<140 GiB VRAM).",
+                    attr,
+                    ngram_mod.weight.numel(),
+                    target_dev,
+                )
+                setattr(owner, attr, None)
             try:
                 res = super().to(*args, **kwargs)
             finally:
-                ple_emb.ngram_embedding = ngram_mod  # type: ignore[assignment]
+                for owner, attr, ngram_mod in ngram_owners:
+                    setattr(owner, attr, ngram_mod)
             return res
 
         return super().to(*args, **kwargs)
@@ -4894,6 +4999,10 @@ class QuantumVisionLLM(nn.Module):
 
         pad_id = getattr(self.tokenizer, "pad_token_id", None)
         eos_id = getattr(self.tokenizer, "eos_token_id", None)
+        if isinstance(pad_id, (list, tuple)):
+            pad_id = pad_id[0] if pad_id else None
+        if isinstance(eos_id, (list, tuple)):
+            eos_id = eos_id[0] if eos_id else None
         if pad_id is None:
             pad_id = eos_id if eos_id is not None else 0
         ple_eos_id = self._get_ple_pad_token_id()

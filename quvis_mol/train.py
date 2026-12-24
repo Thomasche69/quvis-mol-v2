@@ -1478,6 +1478,10 @@ def grpo_step(
 
     pad_id = getattr(model.tokenizer, "pad_token_id", None)
     eos_id = getattr(model.tokenizer, "eos_token_id", None)
+    if isinstance(pad_id, (list, tuple)):
+        pad_id = pad_id[0] if pad_id else None
+    if isinstance(eos_id, (list, tuple)):
+        eos_id = eos_id[0] if eos_id else None
     if pad_id is None:
         pad_id = eos_id if eos_id is not None else 0
 
