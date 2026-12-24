@@ -1080,10 +1080,18 @@ def build_chiral_mirror(
     scanned = 0
     for idx, mol in enumerate(supplier):
         scanned += 1
+        if scanned % 10000 == 0:
+            logger.info("[chiral_mirror] Scanned %d QM9 mols (%d single-chiral candidates)...", scanned, len(raw_candidates))
         if mol is None or mol.GetNumConformers() == 0:
             continue
         try:
             Chem.AssignStereochemistryFrom3D(mol, replaceExistingTags=True)
+            # Fast legacy pre-filter before expensive exact CIP assignment (~10x faster)
+            centers_fast = Chem.FindMolChiralCenters(
+                mol, includeUnassigned=True, useLegacyImplementation=True
+            )
+            if len(centers_fast) != 1:
+                continue
             centers_all = Chem.FindMolChiralCenters(
                 mol, includeUnassigned=True, useLegacyImplementation=False
             )
@@ -1100,6 +1108,8 @@ def build_chiral_mirror(
 
             qm9_name = mol.GetProp("_Name").strip() if mol.HasProp("_Name") else f"gdb_{idx}"
             raw_candidates[non_iso] = (idx, qm9_name, mol, center_idx, cip)
+            if len(raw_candidates) >= max(max_chiral_pairs * 4, 4000):
+                break
         except Exception:
             continue
 
@@ -2411,13 +2421,16 @@ def build_moleculeace(
         )
 
         t_counts = {"train": 0, "val": 0, "test": 0, "cliff_test": 0, "embed_failed": embed_failed}
-        for e in entries:
+        for e_idx, e in enumerate(entries):
+            if e_idx > 0 and e_idx % 100 == 0:
+                logger.info("[moleculeace] %s: embedded %d/%d molecules...", target_name, e_idx, len(entries))
             iso = e["iso"]
             if iso not in conformer_cache:
                 conformer_cache[iso] = embed_3d_deterministic(
                     e["mol_no_h"],
                     seed=deterministic_int_seed(f"moleculeace:{iso}", seed),
                     optimize=True,
+                    max_iters=200,
                 )
             mol_3d = conformer_cache[iso]
             if mol_3d is None:
@@ -2636,10 +2649,16 @@ def build_seechem_3d(
             sdf_path, _ = ensure_qm9_files(cache_dir)
             suppl = Chem.SDMolSupplier(str(sdf_path), removeHs=False, sanitize=True)
             qm9_raw: Dict[str, Tuple[Any, str]] = {}
-            for mol in suppl:
+            qm9_target_pool = 2000 + max(max_pairs * 2, 1200)
+            for q_idx, mol in enumerate(suppl):
+                if q_idx > 0 and q_idx % 10000 == 0:
+                    logger.info("[seechem_3d] Scanned %d QM9 mols (%d candidates)...", q_idx, len(qm9_raw))
                 if mol is None or mol.GetNumConformers() == 0:
                     continue
                 Chem.AssignStereochemistryFrom3D(mol, replaceExistingTags=True)
+                c_fast = Chem.FindMolChiralCenters(mol, includeUnassigned=True, useLegacyImplementation=True)
+                if len(c_fast) != 1:
+                    continue
                 c1 = Chem.FindMolChiralCenters(mol, includeUnassigned=True, useLegacyImplementation=False)
                 if len(c1) != 1 or c1[0][1] not in ("R", "S"):
                     continue
@@ -2647,6 +2666,8 @@ def build_seechem_3d(
                 if non_iso in qm9_raw:
                     continue
                 qm9_raw[non_iso] = (mol, c1[0][1])
+                if len(qm9_raw) >= qm9_target_pool:
+                    break
 
             # Match chiral_mirror's deterministic ordering and skip the first 2000 keys to guarantee zero overlap!
             ordered_qm9 = sorted(qm9_raw.keys(), key=lambda smi: deterministic_hash_key(smi, seed))
