@@ -188,12 +188,12 @@ def aggregate_results(
             cfg_summary["benchmarks"][bm] = bm_entry
         aggregated[cfg_label] = cfg_summary
 
-    # Holm-Bonferroni paired significance tests vs primary reference_arm (use_pareto=True, use_uncert=True)
+    # Holm-Bonferroni paired significance tests vs primary reference_arm (same stage, use_pareto=True, use_uncert=True)
     paired_tests: List[Dict[str, Any]] = []
     raw_ps: List[float] = []
-    for (mode, arm, bridge, use_pareto, use_uncert), base_by_seed in sorted(groups.items()):
-        ref_key = (mode, reference_arm, bridge, True, True)
-        if (mode, arm, bridge, use_pareto, use_uncert) == ref_key:
+    for (mode, arm, bridge, stage_num, use_pareto, use_uncert), base_by_seed in sorted(groups.items()):
+        ref_key = (mode, reference_arm, bridge, stage_num, True, True)
+        if (mode, arm, bridge, stage_num, use_pareto, use_uncert) == ref_key:
             continue
         ref_by_seed = groups.get(ref_key)
         if not ref_by_seed:
@@ -201,7 +201,7 @@ def aggregate_results(
         shared_seeds = sorted(set(base_by_seed.keys()) & set(ref_by_seed.keys()))
         if len(shared_seeds) < 2:
             continue
-        base_label = f"{arm}{_variant_tag(use_pareto, use_uncert)}"
+        base_label = f"{arm}{_variant_tag(stage_num, use_pareto, use_uncert)}"
         for bm, (pkey, higher_is_better, _disp) in PRIMARY_METRICS.items():
             diffs: List[float] = []
             for s in shared_seeds:
