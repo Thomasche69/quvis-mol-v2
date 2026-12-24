@@ -1461,6 +1461,8 @@ def grpo_step(
     dtype_amp: torch.dtype = torch.float32,
     use_amp: bool = False,
     scaler: Optional[Any] = None,
+    anchor_batch: Optional[Dict[str, Any]] = None,
+    sft_anchor_weight: float = 0.0,
 ) -> Dict[str, float]:
     """Execute one checkpoint-safe Physics-Verified GRPO optimization step.
 
@@ -1612,6 +1614,24 @@ def grpo_step(
         loss.backward()
     model.clear_bridge_context()
 
+    # Optional continuous-head SFT anchor (prevents QM9 / MoleculeACE / RegioSQM drift during GRPO!)
+    anchor_loss_val = 0.0
+    if anchor_batch is not None and sft_anchor_weight > 0.0:
+        with torch.amp.autocast(device_type=amp_device, dtype=dtype_amp, enabled=use_amp):
+            anc_out = model(anchor_batch, perturb_mode="none", lm_loss_weight=0.0, task_loss_weight=1.0)
+            anc_task = anc_out.get("task_loss")
+            if anc_task is not None and anc_task.requires_grad:
+                anc_scaled = float(sft_anchor_weight) * anc_task
+                anchor_loss_val = float(anc_task.detach().float().item())
+            else:
+                anc_scaled = None
+        if anc_scaled is not None:
+            if scaler is not None:
+                scaler.scale(anc_scaled).backward()
+            else:
+                anc_scaled.backward()
+        model.clear_bridge_context()
+
     if scaler is not None:
         scaler.unscale_(optimizer)
     trainable_params = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
@@ -1633,6 +1653,7 @@ def grpo_step(
 
     return {
         "grpo_loss": float(loss.detach().item()),
+        "anchor_loss": anchor_loss_val,
         "mean_reward": float(rewards.mean().item()),
         "mean_accuracy": float(np.mean(acc_list)) if acc_list else 0.0,
         "mean_consistency": float(np.mean(cons_list)) if cons_list else 0.0,
@@ -1740,6 +1761,7 @@ def train_stage3_grpo(
     use_amp: bool = False,
     scaler: Optional[Any] = None,
     eval_every: int = 25,
+    anchor_loader: Optional[DataLoader] = None,
 ) -> Dict[str, Any]:
     """Run Stage-3 Physics-Verified GRPO / RLVR training loop with atomic checkpointing."""
     lr = args.lr if args.lr is not None else 5e-5
@@ -1779,11 +1801,23 @@ def train_stage3_grpo(
             "val_info": val_info or {},
         }
 
+    sft_anchor_w = float(getattr(args, "grpo_sft_anchor_weight", 0.30))
+    anchor_iter = iter(anchor_loader) if (anchor_loader is not None and len(anchor_loader) > 0 and sft_anchor_w > 0.0) else None
+    if anchor_iter is not None:
+        logger.info("Stage-3 GRPO: continuous SFT anchor ENABLED (weight=%.3f, %d batches/epoch).", sft_anchor_w, len(anchor_loader))
+
     while global_step < max_steps:
         batch_sampler.set_epoch(epoch)
         for batch in train_loader:
             if global_step >= max_steps:
                 break
+            anc_batch: Optional[Dict[str, Any]] = None
+            if anchor_iter is not None and anchor_loader is not None:
+                try:
+                    anc_batch = next(anchor_iter)
+                except StopIteration:
+                    anchor_iter = iter(anchor_loader)
+                    anc_batch = next(anchor_iter)
             stats = grpo_step(
                 model=model,
                 ref_trainable_state=ref_state,
@@ -1800,6 +1834,8 @@ def train_stage3_grpo(
                 dtype_amp=dtype_amp,
                 use_amp=use_amp,
                 scaler=scaler,
+                anchor_batch=anc_batch,
+                sft_anchor_weight=sft_anchor_w,
             )
             scheduler.step()
             global_step += 1
@@ -1925,23 +1961,34 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     cache.load_cache_dir(cache_dir, benchmarks, arm=args.arm)
     fdims = cache.infer_feature_dims()
 
-    train_records = load_task_records(data_dir, benchmarks, split="train")
-    val_records = load_task_records(data_dir, benchmarks, split="val")
+    all_train_records = load_task_records(data_dir, benchmarks, split="train")
+    all_val_records = load_task_records(data_dir, benchmarks, split="val")
+    # Fit QM9 standardizer and MoleculeACE target vocab strictly on full train split (zero leakage!)
+    qm9_stats = QM9Stats.fit(all_train_records)
+    target_vocab = build_moleculeace_target_vocab(all_train_records)
+
+    anchor_records: List[Dict[str, Any]] = []
     if stage == 3:
         train_records = [
-            r for r in train_records
+            r for r in all_train_records
             if canonical_benchmark(r.get("benchmark", "")) in VERIFIABLE_GRPO_BENCHMARKS
         ]
-        val_records = [
-            r for r in val_records
-            if canonical_benchmark(r.get("benchmark", "")) in VERIFIABLE_GRPO_BENCHMARKS
+        anchor_records = [
+            r for r in all_train_records
+            if canonical_benchmark(r.get("benchmark", "")) in {"qm9_electronic", "moleculeace", "regiosqm", "conformer_delta_e"}
         ]
+        # Keep full val_records across all benchmarks so Stage-3 checkpoint selection guards QM9/MolACE/RegioSQM!
+        val_records = list(all_val_records)
         logger.info(
-            "Stage-3 GRPO filtered to verifiable benchmarks %s: train=%d val=%d",
+            "Stage-3 GRPO filtered to verifiable benchmarks %s: train=%d, continuous_anchor=%d, full_val=%d",
             sorted(VERIFIABLE_GRPO_BENCHMARKS),
             len(train_records),
+            len(anchor_records),
             len(val_records),
         )
+    else:
+        train_records = all_train_records
+        val_records = all_val_records
     if not train_records:
         raise RuntimeError(f"No training records found under {data_dir} for benchmarks={benchmarks}")
     if not val_records:
@@ -1952,10 +1999,6 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         n_val = max(1, len(shuffled) // 10)
         val_records = shuffled[:n_val]
         train_records = shuffled[n_val:]
-
-    # Fit QM9 standardizer and MoleculeACE target vocab strictly on train split (zero leakage!)
-    qm9_stats = QM9Stats.fit(train_records)
-    target_vocab = build_moleculeace_target_vocab(train_records)
 
     # 2. Construct ModelConfig & QuantumVisionLLM
     model_cfg = ModelConfig(
@@ -2162,6 +2205,31 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
 
     # Dispatch Stage-3 Physics-Verified GRPO / RLVR when --stage 3 is requested
     if stage == 3:
+        anchor_loader: Optional[DataLoader] = None
+        if anchor_records and float(getattr(args, "grpo_sft_anchor_weight", 0.30)) > 0.0:
+            anchor_ds = QuantumMolDataset(
+                anchor_records,
+                cache=cache,
+                prompt_mode=args.prompt_mode,
+                qm9_stats=qm9_stats,
+                target_vocab=target_vocab,
+                seed=args.seed + 313,
+            )
+            anchor_sampler = BalancedBenchmarkBatchSampler(
+                anchor_records,
+                batch_size=max(args.batch_size, 4),
+                seed=args.seed + 313,
+                temperature=args.balance_temp,
+                homogeneous_batches=True,
+            )
+            anchor_loader = DataLoader(
+                anchor_ds,
+                batch_sampler=anchor_sampler,
+                num_workers=args.num_workers,
+                collate_fn=train_collator,
+                worker_init_fn=_worker_init_fn,
+                pin_memory=(device.type == "cuda"),
+            )
         return train_stage3_grpo(
             args=args,
             model=model,
@@ -2179,6 +2247,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             use_amp=use_amp,
             scaler=scaler,
             eval_every=eval_every,
+            anchor_loader=anchor_loader,
         )
 
     assert optimizer is not None and scheduler is not None
@@ -2506,6 +2575,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--grpo-kl-beta", type=float, default=0.04, help="KL regularization beta against frozen Stage-2 adapter.")
     p.add_argument("--grpo-max-new-tokens", type=int, default=32)
     p.add_argument("--grpo-temperature", type=float, default=0.8)
+    p.add_argument(
+        "--grpo-sft-anchor-weight",
+        type=float,
+        default=0.30,
+        help="Continuous SFT anchor weight (QM9/MoleculeACE/RegioSQM/Conformer) during Stage-3 GRPO to prevent regression drift.",
+    )
 
     # Backbone & bridge hyperparameters (held identical across arms!)
     p.add_argument("--llm-name", type=str, default="Qwen/Qwen4-35B-A3B")

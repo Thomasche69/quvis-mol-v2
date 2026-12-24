@@ -1051,6 +1051,84 @@ def test_uncertainty_loss_nonneg_smooth_and_datasets_leakage_spice2(tmp_path: Pa
     assert "encoder_conformer_energies_kcal" in sample_mol
 
 
+def test_v21_qm9_moleculeace_atom_heads_and_grpo_sft_anchor() -> None:
+    """Verify v2.1 LLM-gated atom readout heads for QM9/MoleculeACE (zero bypass when h=0!)
+    and continuous SFT anchor inside Stage-3 grpo_step."""
+    from quvis_mol.model import TaskReadoutHeads
+
+    torch.manual_seed(21)
+    heads = TaskReadoutHeads(d_hidden=64, d_atom=32, num_moleculeace_targets=16)
+    h_real = torch.randn(2, 64)
+    h_zero = torch.zeros(2, 64)
+    atom_states = torch.randn(2, 6, 32)
+    atom_mask = torch.tensor([[True, True, True, True, False, False], [True, True, True, True, True, True]])
+    tids = torch.tensor([1, 3], dtype=torch.long)
+
+    # 1. Zero-bypass check (eval mode so Dropout on t_emb is deterministic): when h == 0, atom_states MUST contribute exact 0.0!
+    heads.eval()
+    qm9_z_with = heads.predict_benchmark("qm9_electronic", h_zero, atom_states=atom_states, atom_mask=atom_mask)["preds"]
+    qm9_z_no = heads.predict_benchmark("qm9_electronic", h_zero)["preds"]
+    assert torch.allclose(qm9_z_with, qm9_z_no, atol=1e-6), f"QM9 atom bypass leaked: {(qm9_z_with - qm9_z_no).abs().max()}"
+
+    ace_z_with = heads.predict_benchmark("moleculeace", h_zero, atom_states=atom_states, atom_mask=atom_mask, target_ids=tids)["pred"]
+    ace_z_no = heads.predict_benchmark("moleculeace", h_zero, target_ids=tids)["pred"]
+    assert torch.allclose(ace_z_with, ace_z_no, atol=1e-6), f"MoleculeACE atom bypass leaked: {(ace_z_with - ace_z_no).abs().max()}"
+    # Per-target pKi bias initialized near 7.0!
+    assert abs(float(ace_z_with.mean().item()) - 7.0) < 1.0, f"Unexpected MoleculeACE init center: {ace_z_with}"
+
+    # 2. With nonzero h, atom_states actively refine both QM9 & MoleculeACE with finite grads
+    heads.train()
+    qm9_out = heads.predict_benchmark("qm9_electronic", h_real, atom_states=atom_states, atom_mask=atom_mask)["preds"]
+    ace_out = heads.predict_benchmark("moleculeace", h_real, atom_states=atom_states, atom_mask=atom_mask, target_ids=tids)["pred"]
+    loss_h = qm9_out.pow(2).mean() + (ace_out - 7.5).pow(2).mean()
+    loss_h.backward()
+    assert heads.qm9_atom_gamma.grad is not None and heads.qm9_atom_gamma.grad.abs().item() > 0
+    assert heads.moleculeace_atom_gamma.grad is not None and heads.moleculeace_atom_gamma.grad.abs().item() > 0
+    assert heads.moleculeace_target_bias.weight.grad is not None and heads.moleculeace_target_bias.weight.grad.abs().sum().item() > 0
+
+    # 3. Stage-3 GRPO continuous SFT anchor test on tiny Qwen3_5
+    fdims = _tiny_fdims()
+    cfg = ModelConfig(
+        mode="llm_full",
+        arm="quantum_vision",
+        bridge="chem_deepstack",
+        d_level=32,
+        num_bridge_tokens=4,
+        deepstack_attn_dim=32,
+        deepstack_heads=4,
+        chiral_out_dim=16,
+        lora_r=4,
+        lora_alpha=8,
+        gradient_checkpointing=False,
+        dtype="fp32",
+        feature_dims=fdims,
+    )
+    llm, _, _ = _build_tiny_frontier_backbone("qwen3_5")
+    tok = TinyTokenizer()
+    model = QuantumVisionLLM(cfg, llm_override=llm, tokenizer_override=tok)
+    ref_state = model.trainable_state_dict()
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
+
+    grpo_batch = _make_llm_batch(batch_size=2, benchmark="chiral_mirror", is_pair=False)
+    anchor_batch = _make_llm_batch(batch_size=2, benchmark="moleculeace", is_pair=False)
+    anchor_batch["targets"]["y_reg"] = torch.tensor([7.2, 6.4], dtype=torch.float32)
+    anchor_batch["targets"]["target_ids"] = torch.tensor([1, 2], dtype=torch.long)
+
+    ace_before = model.heads.moleculeace_target_bias.weight.detach().clone()
+    stats = grpo_step(
+        model=model,
+        ref_trainable_state=ref_state,
+        batch=grpo_batch,
+        optimizer=opt,
+        group_size=2,
+        max_new_tokens=4,
+        anchor_batch=anchor_batch,
+        sft_anchor_weight=0.30,
+    )
+    assert math.isfinite(stats["grpo_loss"]) and math.isfinite(stats["anchor_loss"]) and stats["anchor_loss"] > 0.0
+    assert not torch.allclose(ace_before, model.heads.moleculeace_target_bias.weight), "SFT anchor did not update MoleculeACE head!"
+
+
 if __name__ == "__main__":
     import tempfile
 
@@ -1089,6 +1167,10 @@ if __name__ == "__main__":
             lambda: test_uncertainty_loss_nonneg_smooth_and_datasets_leakage_spice2(
                 Path(tempfile.mkdtemp(prefix="quvis_v2_audit_"))
             ),
+        ),
+        (
+            "test_v21_qm9_moleculeace_atom_heads_and_grpo_sft_anchor",
+            test_v21_qm9_moleculeace_atom_heads_and_grpo_sft_anchor,
         ),
     ]
     for _name, _fn in _tests:

@@ -161,6 +161,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
                     "--max-steps", str(args.max_steps_stage3),
                     "--batch-size", str(max(1, args.batch_size_stage2 // 2)),
                     "--grpo-group-size", str(args.grpo_group_size),
+                    "--grpo-sft-anchor-weight", str(args.grpo_sft_anchor_weight),
                     "--dtype", dtype,
                 ]
                 if use_4bit:
@@ -173,6 +174,25 @@ def run_pipeline(args: argparse.Namespace) -> None:
                     cmd3.extend(["--push-to-hub", args.push_to_hub])
                 _run_cmd(cmd3, dry_run=args.dry_run)
                 final_ckpt = s3_dir / "state" / "best.pt"
+
+            # Evaluate Stage-2 checkpoint as well when Stage 3 also ran (direct Stage 2 vs Stage 3 delta!)
+            if 2 in stages and 3 in stages and stage2_ckpt is not None:
+                eval_s2_cmd = [
+                    py, "-m", "quvis_mol.eval_suite",
+                    "--checkpoint", str(stage2_ckpt),
+                    "--data-dir", str(args.data_dir),
+                    "--out-dir", str(arm_root / "stage2_eval"),
+                    "--run-tag", f"{arm}_{args.bridge}_s{seed}_stage2",
+                    "--benchmarks", *benchmarks,
+                    "--seed", str(seed),
+                ]
+                if args.cache_dir:
+                    eval_s2_cmd.extend(["--cache-dir", str(args.cache_dir)])
+                if use_4bit:
+                    eval_s2_cmd.append("--load-in-4bit")
+                if args.eval_generation:
+                    eval_s2_cmd.append("--eval-generation")
+                _run_cmd(eval_s2_cmd, dry_run=args.dry_run)
 
             if final_ckpt is not None:
                 eval_cmd = [
@@ -281,6 +301,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--counterfactual-weight", type=float, default=0.5)
     p.add_argument("--cf-every", type=int, default=2)
     p.add_argument("--grpo-group-size", type=int, default=4)
+    p.add_argument("--grpo-sft-anchor-weight", type=float, default=0.30)
     p.add_argument("--run-ablations", action="store_true")
     p.add_argument("--eval-generation", action="store_true")
     p.add_argument("--push-to-hub", type=str, default=None)

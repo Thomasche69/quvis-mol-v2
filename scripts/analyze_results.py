@@ -108,36 +108,39 @@ def aggregate_results(
     seed: int = 2026,
 ) -> Dict[str, Any]:
     payloads = _load_result_files(results_dir)
-    groups: Dict[Tuple[str, str, str, bool, bool], Dict[int, Dict[str, Any]]] = defaultdict(dict)
+    groups: Dict[Tuple[str, str, str, int, bool, bool], Dict[int, Dict[str, Any]]] = defaultdict(dict)
     for pl in payloads:
         meta = pl["meta"]
         use_pareto = bool(meta.get("use_pareto_fusion", True))
         use_uncert = bool(meta.get("use_uncertainty_weighting", True))
+        stage_num = int(meta.get("stage", 1 if meta.get("mode") == "fast_probe" else 2))
         key = (
             str(meta.get("mode", "")),
             str(meta.get("arm", "")),
             str(meta.get("bridge", "")),
+            stage_num,
             use_pareto,
             use_uncert,
         )
         run_seed = int(meta.get("seed", 0))
         groups[key][run_seed] = pl
 
-    def _variant_tag(use_pareto: bool, use_uncert: bool) -> str:
-        tags: List[str] = []
+    def _variant_tag(stage_num: int, use_pareto: bool, use_uncert: bool) -> str:
+        tags: List[str] = [f"s{stage_num}"]
         if not use_pareto:
             tags.append("no_pareto")
         if not use_uncert:
             tags.append("no_uncertainty")
-        return ("__" + "_".join(tags)) if tags else ""
+        return "__" + "_".join(tags)
 
     aggregated: Dict[str, Any] = {}
-    for (mode, arm, bridge, use_pareto, use_uncert), by_seed in sorted(groups.items()):
-        cfg_label = f"{mode}__{arm}__{bridge}{_variant_tag(use_pareto, use_uncert)}"
+    for (mode, arm, bridge, stage_num, use_pareto, use_uncert), by_seed in sorted(groups.items()):
+        cfg_label = f"{mode}__{arm}__{bridge}{_variant_tag(stage_num, use_pareto, use_uncert)}"
         cfg_summary: Dict[str, Any] = {
             "mode": mode,
             "arm": arm,
             "bridge": bridge,
+            "stage": stage_num,
             "use_pareto_fusion": use_pareto,
             "use_uncertainty_weighting": use_uncert,
             "seeds": sorted(by_seed.keys()),

@@ -3480,11 +3480,35 @@ class TaskReadoutHeads(nn.Module):
         self.chiral_axial_cls = _mlp(1)
         self.seechem_3d_cls = _mlp(1)
         # QM9 5 electronic properties: [mu, homo, lumo, gap, alpha]
+        # Combines LLM readout with zero-preserving LLM-gated extensive (sum), extremal (max), and mean atom pooling!
         self.qm9_reg = _mlp(len(QM9_PROPERTIES))
+        self.qm9_q_norm = nn.Parameter(torch.ones(d_hidden))
+        self.qm9_q_proj = nn.Linear(d_hidden, 128, bias=False)
+        self.qm9_q_gate = nn.Linear(128, 128, bias=False)
+        self.qm9_atom_mlp = nn.Sequential(
+            nn.LayerNorm(d_atom),
+            nn.Linear(d_atom, 128),
+            nn.GELU(),
+            nn.Linear(128, 128),
+        )
+        self.qm9_atom_out = nn.Sequential(
+            nn.Linear(128 * 3, 128, bias=False),
+            nn.GELU(),
+            nn.Linear(128, len(QM9_PROPERTIES), bias=False),
+        )
+        self.qm9_atom_gamma = nn.Parameter(torch.tensor(0.25))
+
         # RegioSQM20 reactive site pointer head
         self.regiosqm_ptr = AtomPointerHead(d_query=d_hidden, d_atom=d_atom, d_proj=256)
-        # MoleculeACE potency regression (+ optional target conditioning for fast_probe)
-        self.moleculeace_target_emb = nn.Embedding(max(num_moleculeace_targets, 2), 64)
+
+        # MoleculeACE potency regression: Target FiLM + zero-preserving LLM-gated local-cliff atom attention + per-target pKi bias
+        n_ace_t = max(num_moleculeace_targets, 2)
+        self.moleculeace_target_emb = nn.Embedding(n_ace_t, 64)
+        self.moleculeace_target_bias = nn.Embedding(n_ace_t, 1)
+        nn.init.constant_(self.moleculeace_target_bias.weight, 7.0)  # ChEMBL pKi/pEC50 center
+        self.moleculeace_film = nn.Linear(64, d_hidden * 2)
+        nn.init.zeros_(self.moleculeace_film.weight)
+        nn.init.zeros_(self.moleculeace_film.bias)
         self.moleculeace_reg = nn.Sequential(
             nn.LayerNorm(d_hidden + 64),
             nn.Dropout(dropout),
@@ -3492,6 +3516,23 @@ class TaskReadoutHeads(nn.Module):
             nn.GELU(),
             nn.Linear(256, 1),
         )
+        self.moleculeace_q_norm = nn.Parameter(torch.ones(d_hidden))
+        self.moleculeace_q_proj = nn.Linear(d_hidden, 128, bias=False)
+        self.moleculeace_q_gate = nn.Linear(128, 128, bias=False)
+        self.moleculeace_t_gate = nn.Linear(64, 128)
+        self.moleculeace_atom_mlp = nn.Sequential(
+            nn.LayerNorm(d_atom),
+            nn.Linear(d_atom, 128),
+            nn.GELU(),
+            nn.Linear(128, 128),
+        )
+        self.moleculeace_atom_attn = nn.Linear(128, 1, bias=False)
+        self.moleculeace_atom_out = nn.Sequential(
+            nn.Linear(128 * 3, 128, bias=False),
+            nn.GELU(),
+            nn.Linear(128, 1, bias=False),
+        )
+        self.moleculeace_atom_gamma = nn.Parameter(torch.tensor(0.25))
 
     def predict_benchmark(
         self,
@@ -3519,7 +3560,21 @@ class TaskReadoutHeads(nn.Module):
         if bm == "chem_instruct":
             return {}
         if bm == "qm9_electronic":
-            return {"preds": self.qm9_reg(h_in).float()}
+            base_pred = self.qm9_reg(h_in).float()
+            if atom_states is not None and atom_mask is not None:
+                a_in = self.qm9_atom_mlp(atom_states.to(dtype=work_dtype))  # (B, N, 128)
+                h_f = h_in.float()
+                h_n = ((h_f * torch.rsqrt(h_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)) * self.qm9_q_norm.float()).to(dtype=work_dtype)
+                q0 = self.qm9_q_proj(h_n)  # exact 0 when h_in == 0
+                a_cond = a_in * torch.tanh(self.qm9_q_gate(q0)).unsqueeze(1)
+                m_f = atom_mask.to(dtype=a_cond.dtype).unsqueeze(-1)
+                a_masked = a_cond * m_f
+                a_sum = torch.asinh(a_masked.sum(dim=1))
+                a_mean = a_masked.sum(dim=1) / m_f.sum(dim=1).clamp_min(1.0)
+                a_max = _masked_max(a_cond, atom_mask, dim=1)
+                atom_delta = self.qm9_atom_out(torch.cat([a_sum, a_max, a_mean], dim=-1)).float()
+                base_pred = base_pred + torch.tanh(self.qm9_atom_gamma).float() * atom_delta
+            return {"preds": base_pred}
         if bm == "regiosqm":
             assert atom_states is not None and atom_mask is not None
             return {"atom_logits": self.regiosqm_ptr(h_in, atom_states, atom_mask)}
@@ -3529,7 +3584,28 @@ class TaskReadoutHeads(nn.Module):
             else:
                 tid = target_ids.clamp(0, self.moleculeace_target_emb.num_embeddings - 1)
             t_emb = self.moleculeace_target_emb(tid).to(dtype=work_dtype)
-            return {"pred": self.moleculeace_reg(torch.cat([h_in, t_emb], dim=-1)).squeeze(-1).float()}
+            t_bias = self.moleculeace_target_bias(tid).squeeze(-1).float()
+            film_g, film_b = self.moleculeace_film(t_emb).chunk(2, dim=-1)
+            h_mod = h_in * (1.0 + torch.tanh(film_g)) + film_b
+            pred = self.moleculeace_reg(torch.cat([h_mod, t_emb], dim=-1)).squeeze(-1).float() + t_bias
+            if atom_states is not None and atom_mask is not None:
+                a_in = self.moleculeace_atom_mlp(atom_states.to(dtype=work_dtype))  # (B, N, 128)
+                h_f = h_in.float()
+                h_n = ((h_f * torch.rsqrt(h_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)) * self.moleculeace_q_norm.float()).to(dtype=work_dtype)
+                q0 = self.moleculeace_q_proj(h_n)  # exact 0 when h_in == 0
+                q_gate = torch.tanh(self.moleculeace_q_gate(q0)) * (1.0 + 0.5 * torch.tanh(self.moleculeace_t_gate(t_emb)))
+                a_cond = a_in * q_gate.unsqueeze(1)
+                m_f = atom_mask.to(dtype=a_cond.dtype).unsqueeze(-1)
+                a_masked = a_cond * m_f
+                # Attention + max + mean capture localized activity-cliff substituent flips!
+                attn_scores = self.moleculeace_atom_attn(a_cond).squeeze(-1).float().masked_fill(~atom_mask, -1e4)
+                attn_w = torch.softmax(attn_scores, dim=-1).to(dtype=a_cond.dtype).unsqueeze(-1)
+                a_attn = (a_cond * attn_w).sum(dim=1)
+                a_max = _masked_max(a_cond, atom_mask, dim=1)
+                a_mean = a_masked.sum(dim=1) / m_f.sum(dim=1).clamp_min(1.0)
+                atom_delta = self.moleculeace_atom_out(torch.cat([a_attn, a_max, a_mean], dim=-1)).squeeze(-1).float()
+                pred = pred + torch.tanh(self.moleculeace_atom_gamma).float() * atom_delta
+            return {"pred": pred}
         raise ValueError(f"Unsupported benchmark {benchmark!r}")
 
 
