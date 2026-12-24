@@ -4114,6 +4114,23 @@ class QuantumVisionLLM(nn.Module):
             )
             use_4bit = False
             cfg.load_in_4bit = False
+        # Qwen4Moe stores 32B/35B params in 3D nn.Parameter experts (unquantizable by bitsandbytes!),
+        # and quantizing its Hyper-Connections / MoE routers / DeltaNet in_proj_a,b to 4-bit destroys
+        # logits (LM CE ~130!). On >=78 GiB GPUs (G4/H100/A100-80G), pure BF16 with CPU PLE fits in ~65 GiB!
+        _tcfg_check = getattr(hf_cfg, "text_config", hf_cfg)
+        _is_qwen4_moe = getattr(_tcfg_check, "model_type", "") == "qwen4_moe"
+        if use_4bit and _is_qwen4_moe and torch.cuda.is_available():
+            _gpu_gib = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024 ** 3)
+            if _gpu_gib >= 78.0:
+                logger.warning(
+                    "Disabling bitsandbytes 4-bit on Qwen4Moe (%s): bitsandbytes skips 3D MoE experts "
+                    "(60 GiB) while corrupting Hyper-Connections/DeltaNet/router Linear layers (LM loss ~130). "
+                    "Loading pure BF16 with CPU PLE (~65 GiB on %.1f GiB GPU) — faster & zero logit corruption!",
+                    cfg.llm_name,
+                    _gpu_gib,
+                )
+                use_4bit = False
+                cfg.load_in_4bit = False
 
         # Build an exact single-GPU device_map.
         # For Qwen4Moe with PLE (38.15 GiB ngram_embedding), transformers' `device_map="auto"`
@@ -4240,7 +4257,20 @@ class QuantumVisionLLM(nn.Module):
                 bnb_4bit_use_double_quant=True,
                 bnb_4bit_compute_dtype=compute_dtype,
                 llm_int8_enable_fp32_cpu_offload=True,
-                llm_int8_skip_modules=["visual", "vision_tower", "ple"],
+                llm_int8_skip_modules=[
+                    "visual",
+                    "vision_tower",
+                    "ple",
+                    "lm_head",
+                    "hyper_connection_mixer",
+                    "attn_hyper_connection",
+                    "mlp_hyper_connection",
+                    "gate",
+                    "shared_expert_gate",
+                    "indexer",
+                    "in_proj_a",
+                    "in_proj_b",
+                ],
             )
             load_kw: Dict[str, Any] = {
                 "quantization_config": bnb_cfg,

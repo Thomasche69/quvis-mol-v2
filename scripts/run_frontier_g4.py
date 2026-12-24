@@ -129,6 +129,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
                     "--batch-size", str(args.batch_size_stage2),
                     "--grad-accum", str(args.grad_accum),
                     "--counterfactual-weight", str(args.counterfactual_weight),
+                    "--cf-every", str(args.cf_every),
                     "--dtype", dtype,
                 ]
                 if use_4bit:
@@ -278,6 +279,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-size-stage2", type=int, default=4)
     p.add_argument("--grad-accum", type=int, default=8)
     p.add_argument("--counterfactual-weight", type=float, default=0.5)
+    p.add_argument("--cf-every", type=int, default=2)
     p.add_argument("--grpo-group-size", type=int, default=4)
     p.add_argument("--run-ablations", action="store_true")
     p.add_argument("--eval-generation", action="store_true")

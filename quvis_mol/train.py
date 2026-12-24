@@ -2211,6 +2211,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     optimizer.zero_grad(set_to_none=True)
     micro_step = 0
     accum_loss = 0.0
+    accum_task_loss = 0.0
+    accum_lm_loss = 0.0
     accum_cf_loss = 0.0
     cf_gen = torch.Generator(device="cpu").manual_seed(args.seed + 777)
 
@@ -2301,6 +2303,10 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 model.clear_bridge_context()
 
             accum_loss += float(clean_loss.detach().float().item()) / float(args.grad_accum)
+            if out_clean.get("task_loss") is not None:
+                accum_task_loss += float(out_clean["task_loss"].detach().float().item()) / float(args.grad_accum)
+            if out_clean.get("lm_loss") is not None:
+                accum_lm_loss += float(out_clean["lm_loss"].detach().float().item()) / float(args.grad_accum)
             accum_cf_loss += cf_loss_val / float(args.grad_accum)
             micro_step += 1
 
@@ -2325,6 +2331,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                     logger.warning("Skipping non-finite optimizer step at global_step=%d (loss=%s, grad_norm=%s)", global_step, accum_loss, grad_norm)
                     optimizer.zero_grad(set_to_none=True)
                     accum_loss = 0.0
+                    accum_task_loss = 0.0
+                    accum_lm_loss = 0.0
                     accum_cf_loss = 0.0
                     continue
                 if scaler is not None:
@@ -2345,6 +2353,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                         "step": global_step,
                         "epoch": epoch,
                         "train_loss": round(accum_loss, 5),
+                        "task_loss": round(accum_task_loss, 5),
+                        "lm_loss": round(accum_lm_loss, 5),
                         "cf_loss": round(accum_cf_loss, 5),
                         "grad_norm": round(grad_norm, 4),
                         "lr": cur_lr,
@@ -2352,10 +2362,12 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                         "gates": {k: round(v, 5) for k, v in gates.items()},
                     }
                     logger.info(
-                        "step %d/%d | loss=%.4f cf=%.4f grad=%.3f lr=%.2e gates=%s",
+                        "step %d/%d | loss=%.4f (task=%.4f lm=%.4f) cf=%.4f grad=%.3f lr=%.2e gates=%s",
                         global_step,
                         max_steps,
                         accum_loss,
+                        accum_task_loss,
+                        accum_lm_loss,
                         accum_cf_loss,
                         grad_norm,
                         cur_lr,
@@ -2365,6 +2377,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                         hf.write(json.dumps(log_rec) + "\n")
 
                 accum_loss = 0.0
+                accum_task_loss = 0.0
+                accum_lm_loss = 0.0
                 accum_cf_loss = 0.0
 
                 # Periodic Validation + Atomic Checkpointing + Early Stopping
