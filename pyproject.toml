@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quvis-mol"
+version = "2.0.0"
+description = "QuVis-Mol v2: Quantum-Vision SE(3) Chiral & Electronic Molecular Encoder with Chem-DeepStack for Frontier LLMs (Qwen4 / Qwen3.8 / Qwen3.5 / Muse-Glimmer-1.5)"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.6.0",
+    "transformers>=5.20.0",
+    "peft>=0.15.0",
+    "accelerate>=1.5.0",
+    "huggingface-hub>=0.29.0",
+    "safetensors>=0.4.5",
+    "rdkit>=2024.3.1",
+    "numpy>=1.26.0",
+    "scipy>=1.12.0",
+    "scikit-learn>=1.5.0",
+    "matplotlib>=3.8.0",
+    "datasets>=3.0.0",
+    "tqdm>=4.66.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+quantum = [
+    "e3nn>=0.4.4",
+    "mace-torch>=0.3.12",
+    "aimnet>=0.2.5",
+    "unimol-tools>=0.1.5",
+    "ase>=3.23.0",
+]
+qlora = [
+    "bitsandbytes>=0.45.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["quvis_mol*"]
