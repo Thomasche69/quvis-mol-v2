@@ -83,30 +83,38 @@ def run_pipeline(args: argparse.Namespace) -> None:
             stage2_ckpt: Optional[Path] = None
             final_ckpt: Optional[Path] = None
 
+            s1_dir = arm_root / "stage1_probe"
+            existing_s1 = s1_dir / "state" / "best.pt"
             if 1 in stages:
-                s1_dir = arm_root / "stage1_probe"
-                cmd1 = [
-                    py, "-m", "quvis_mol.train",
-                    "--stage", "1",
-                    "--arm", arm,
-                    "--bridge", args.bridge,
-                    "--benchmarks", *benchmarks,
-                    "--data-dir", str(args.data_dir),
-                    "--out-dir", str(s1_dir),
-                    "--seed", str(seed),
-                    "--max-steps", str(args.max_steps_stage1),
-                    "--batch-size", str(args.batch_size_stage1),
-                    "--grad-accum", "1",
-                    "--dtype", dtype,
-                ]
-                if args.cache_dir:
-                    cmd1.extend(["--cache-dir", str(args.cache_dir)])
-                _run_cmd(cmd1, dry_run=args.dry_run)
-                stage1_ckpt = s1_dir / "state" / "best.pt"
+                if existing_s1.exists() and not args.dry_run:
+                    print(f"[run_frontier_g4] Reusing existing Stage-1 checkpoint: {existing_s1}", flush=True)
+                else:
+                    cmd1 = [
+                        py, "-m", "quvis_mol.train",
+                        "--stage", "1",
+                        "--arm", arm,
+                        "--bridge", args.bridge,
+                        "--benchmarks", *benchmarks,
+                        "--data-dir", str(args.data_dir),
+                        "--out-dir", str(s1_dir),
+                        "--seed", str(seed),
+                        "--max-steps", str(args.max_steps_stage1),
+                        "--batch-size", str(args.batch_size_stage1),
+                        "--grad-accum", "1",
+                        "--dtype", dtype,
+                    ]
+                    if args.cache_dir:
+                        cmd1.extend(["--cache-dir", str(args.cache_dir)])
+                    _run_cmd(cmd1, dry_run=args.dry_run)
+                stage1_ckpt = existing_s1
                 final_ckpt = stage1_ckpt
+            elif existing_s1.exists():
+                stage1_ckpt = existing_s1
+                print(f"[run_frontier_g4] Found existing Stage-1 checkpoint for Stage-2 init: {existing_s1}", flush=True)
 
+            s2_dir = arm_root / "stage2_sft"
+            existing_s2 = s2_dir / "state" / "best.pt"
             if 2 in stages:
-                s2_dir = arm_root / "stage2_sft"
                 cmd2 = [
                     py, "-m", "quvis_mol.train",
                     "--stage", "2",
@@ -132,8 +140,10 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 if args.push_to_hub and 3 not in stages and arm == "quantum_vision":
                     cmd2.extend(["--push-to-hub", args.push_to_hub])
                 _run_cmd(cmd2, dry_run=args.dry_run)
-                stage2_ckpt = s2_dir / "state" / "best.pt"
+                stage2_ckpt = existing_s2
                 final_ckpt = stage2_ckpt
+            elif existing_s2.exists():
+                stage2_ckpt = existing_s2
 
             if 3 in stages:
                 s3_dir = arm_root / "stage3_grpo"
