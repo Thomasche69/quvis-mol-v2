@@ -59,6 +59,7 @@ from quvis_mol.model import (
 from quvis_mol.train import (
     ALL_BENCHMARKS,
     FeatureCacheStore,
+    MoleculeACEStats,
     QM9Stats,
     QuantumBatchCollator,
     QuantumMolDataset,
@@ -365,6 +366,7 @@ def evaluate_benchmark_condition(
     seed: int,
     dtype_amp: torch.dtype,
     use_amp: bool,
+    moleculeace_stats: Optional[MoleculeACEStats] = None,
 ) -> Tuple[Dict[str, float], Dict[str, Dict[str, float]], List[Dict[str, Any]]]:
     """Evaluate one `(benchmark, prompt_mode, control)` cell on the exact test records."""
     bm = canonical_benchmark(benchmark)
@@ -395,6 +397,7 @@ def evaluate_benchmark_condition(
         target_vocab=target_vocab,
         mol_id_override=mol_id_override,
         seed=seed,
+        moleculeace_stats=moleculeace_stats,
     )
     collator = QuantumBatchCollator(
         mode=model.mode,
@@ -571,10 +574,12 @@ def evaluate_benchmark_condition(
 
             elif bm == "moleculeace":
                 preds = bpred["pred"].cpu().numpy()
-                y_reg = targets["y_reg"][idxs].numpy()
+                y_raw_t = targets.get("y_reg_raw", targets["y_reg"])[idxs].numpy()
+                mstats = moleculeace_stats or MoleculeACEStats.identity()
                 for loc, i in enumerate(idxs):
-                    yt = float(y_reg[loc])
-                    yp = float(preds[loc])
+                    t_name = batch["target_names"][i]
+                    yt = float(y_raw_t[loc])
+                    yp = mstats.denormalize(float(preds[loc]), t_name)
                     instances.append(
                         {
                             "sample_id": batch["task_ids"][i],
@@ -583,7 +588,7 @@ def evaluate_benchmark_condition(
                             "prompt_mode": prompt_mode,
                             "control": control,
                             "mol_ids": batch["mol_ids"][i],
-                            "target_name": batch["target_names"][i],
+                            "target_name": t_name,
                             "cliff_mol": int(batch["cliff_mols"][i]),
                             "y_true": round(yt, 6),
                             "y_pred": round(yp, 6),
@@ -785,6 +790,11 @@ def run_evaluation(
         )
 
     cfg = model.cfg
+    moleculeace_stats = (
+        MoleculeACEStats.from_dict(ckpt.get("moleculeace_stats"))
+        if ckpt.get("moleculeace_stats")
+        else MoleculeACEStats.identity()
+    )
     active_bms = (
         parse_benchmark_list(benchmarks)
         if benchmarks
@@ -850,6 +860,7 @@ def run_evaluation(
                     seed=seed,
                     dtype_amp=dtype_amp,
                     use_amp=use_amp,
+                    moleculeace_stats=moleculeace_stats,
                 )
                 nested_summary[bm][pm][ctrl] = m_dict
                 if tgt_dict:

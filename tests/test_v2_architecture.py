@@ -1073,8 +1073,8 @@ def test_v21_qm9_moleculeace_atom_heads_and_grpo_sft_anchor() -> None:
     ace_z_with = heads.predict_benchmark("moleculeace", h_zero, atom_states=atom_states, atom_mask=atom_mask, target_ids=tids)["pred"]
     ace_z_no = heads.predict_benchmark("moleculeace", h_zero, target_ids=tids)["pred"]
     assert torch.allclose(ace_z_with, ace_z_no, atol=1e-6), f"MoleculeACE atom bypass leaked: {(ace_z_with - ace_z_no).abs().max()}"
-    # Per-target pKi bias initialized near 7.0!
-    assert abs(float(ace_z_with.mean().item()) - 7.0) < 1.0, f"Unexpected MoleculeACE init center: {ace_z_with}"
+    # v2.2 per-target standardized z-bias initialized near 0.0!
+    assert abs(float(ace_z_with.mean().item()) - 0.0) < 1.0, f"Unexpected MoleculeACE init center: {ace_z_with}"
 
     # 2. With nonzero h, atom_states actively refine both QM9 & MoleculeACE with finite grads
     heads.train()
@@ -1129,6 +1129,150 @@ def test_v21_qm9_moleculeace_atom_heads_and_grpo_sft_anchor() -> None:
     assert not torch.allclose(ace_before, model.heads.moleculeace_target_bias.weight), "SFT anchor did not update MoleculeACE head!"
 
 
+def test_v22_moleculeace_cliff_architecture_and_zero_perturbation_fix() -> None:
+    """Verify all v2.2 MoleculeACE & zero-perturbation architectural guarantees:
+    1) Zero-perturbation OOD DC-offset bug fix: ChemDeepStackBridge/QFormer/Layer0MLP emit exact 0.0
+       prefix & injection_kv under perturb_mode='zero', leaving DeepStackGatedInjector bit-exact identity!
+    2) MoleculeACE v2.2 head: heavy-atom-only (H-invariant), uncapped AIMNet2, 2D ECFP4 + signed
+       Target-FiLM (can reverse sign across targets), exact zero delta when is_zeroed=True, finite grads.
+    3) MoleculeACEStats standardization round-trip, compute_fp2d_vector shape (2231,), pairwise cliff loss,
+       and matched same-target pair batching in BalancedBenchmarkBatchSampler.
+    """
+    import numpy as np
+    from quvis_mol.model import (
+        FP2D_DIM,
+        ChemDeepStackBridge,
+        ChemFeaturePacker,
+        Layer0MLPBridge,
+        QFormerBridge,
+        TaskReadoutHeads,
+        compute_task_loss_per_sample,
+    )
+    from quvis_mol.train import BalancedBenchmarkBatchSampler, MoleculeACEStats, compute_fp2d_vector
+
+    torch.manual_seed(22)
+    fdims = _tiny_fdims()
+    packer = ChemFeaturePacker(arm="quantum_vision", d_level=32, chiral_out_dim=16, feature_dims=fdims)
+    m0 = _make_chiral_mol(seed=101, n_atoms=8)
+    m1 = _make_chiral_mol(seed=202, n_atoms=10)
+    fp0 = compute_fp2d_vector("Cc1ccc(C(=O)Nc2ccccc2)cc1")
+    fp1 = compute_fp2d_vector("Clc1ccc(C(=O)Nc2ccccc2)cc1")
+    assert fp0 is not None and fp0.shape == (FP2D_DIM,)
+    assert fp1 is not None and fp1.shape == (FP2D_DIM,)
+    assert float(np.abs(fp0 - fp1).sum()) > 1.0, "ECFP4+MedChem must sharply separate -CH3 vs -Cl cliff!"
+    m0["fp_2d"] = torch.from_numpy(fp0)
+    m1["fp_2d"] = torch.from_numpy(fp1)
+
+    # 1. Zero-perturbation OOD bias bug fix across ALL 3 bridges
+    pkt_zero = packer([m0, m1], perturb_mode="zero")
+    assert pkt_zero.is_zeroed is True
+    assert pkt_zero.mol_a_fp2d is not None and pkt_zero.mol_a_fp2d.abs().max().item() == 0.0
+    assert pkt_zero.mol_a_aim_direct is not None and pkt_zero.mol_a_aim_direct.abs().max().item() == 0.0
+
+    for br in (
+        ChemDeepStackBridge(d_level=32, d_llm=64, num_tokens=4, d_attn=32, num_heads=4),
+        QFormerBridge(d_level=32, d_llm=64, num_tokens=4, d_qformer=32, num_heads=4, num_layers=1),
+        Layer0MLPBridge(d_level=32, d_llm=64, num_tokens=4),
+    ):
+        br.eval()
+        # Even with non-zero DeepStack gates & large Muse-like prefix_scale=1.0, zeroed packet MUST emit exact 0!
+        with torch.no_grad():
+            br.prefix_scale.fill_(1.0)
+            if isinstance(br, ChemDeepStackBridge):
+                for inj in br.injectors:
+                    inj.gamma_attn.fill_(0.5)
+                    if inj.gamma_ffn is not None:
+                        inj.gamma_ffn.fill_(0.5)
+        bout = br(pkt_zero)
+        assert bout.is_zeroed is True
+        assert bout.prefix_embeds.abs().max().item() == 0.0, f"{type(br).__name__} leaked non-zero prefix under zero!"
+        assert bout.pooled_state.abs().max().item() == 0.0, f"{type(br).__name__} leaked non-zero pooled under zero!"
+        if isinstance(br, ChemDeepStackBridge) and bout.injection_kv is not None:
+            h_in = torch.randn(2, 6, 64)
+            for lvl, (ckv, cmask) in bout.injection_kv.items():
+                assert ckv.abs().max().item() == 0.0, f"DeepStack level {lvl} leaked non-zero resampler(0)!"
+                h_out = br.injectors[lvl](h_in, ckv, cmask)
+                assert torch.equal(h_out, h_in), f"DeepStack injector {lvl} modified h_in under zero perturbation!"
+
+    # 2. Shuffle perturbation must permute fp_2d & aim_direct cleanly
+    pkt_clean = packer([m0, m1], perturb_mode="none")
+    pkt_shuf = packer([m0, m1], perturb_mode="shuffle")
+    assert pkt_shuf.is_zeroed is False
+    assert torch.allclose(pkt_shuf.mol_a_fp2d[0], pkt_clean.mol_a_fp2d[1], atol=1e-6)
+    assert torch.allclose(pkt_shuf.mol_a_fp2d[1], pkt_clean.mol_a_fp2d[0], atol=1e-6)
+
+    # 3. MoleculeACE v2.2 head: H-atom invariance, exact zero when is_zeroed=True, pairwise cliff loss & grads
+    heads = TaskReadoutHeads(d_hidden=64, d_atom=32, num_moleculeace_targets=16, d_aim_direct=fdims.aimnet_aim + 1)
+    heads.eval()
+    h_real = torch.randn(2, 64)
+    tids = torch.tensor([1, 1], dtype=torch.long)
+    # Perturbing ONLY H-atom features (where heavy_mask == False) must NOT change prediction!
+    a_st = pkt_clean.mol_a_atom_states.detach().clone()
+    a_st_h_pert = a_st.clone()
+    h_only = pkt_clean.mol_a_valid_mask & (~pkt_clean.mol_a_heavy_mask)
+    if h_only.any():
+        a_st_h_pert[h_only] = a_st_h_pert[h_only] + 10.0
+    p1 = heads.predict_benchmark(
+        "moleculeace", h_real, atom_states=a_st, atom_mask=pkt_clean.mol_a_valid_mask,
+        target_ids=tids, heavy_mask=pkt_clean.mol_a_heavy_mask, aim_direct=pkt_clean.mol_a_aim_direct,
+        coords=pkt_clean.mol_a_coords, fp_2d=pkt_clean.mol_a_fp2d, is_zeroed=False,
+    )["pred"]
+    p1_h = heads.predict_benchmark(
+        "moleculeace", h_real, atom_states=a_st_h_pert, atom_mask=pkt_clean.mol_a_valid_mask,
+        target_ids=tids, heavy_mask=pkt_clean.mol_a_heavy_mask, aim_direct=pkt_clean.mol_a_aim_direct,
+        coords=pkt_clean.mol_a_coords, fp_2d=pkt_clean.mol_a_fp2d, is_zeroed=False,
+    )["pred"]
+    assert torch.allclose(p1, p1_h, atol=1e-5), f"H-atom features leaked into heavy-atom MoleculeACE head: {(p1 - p1_h).abs().max()}"
+
+    # is_zeroed=True matches no-molecule base prediction bit-for-bit
+    p_zero = heads.predict_benchmark(
+        "moleculeace", h_real, atom_states=a_st, atom_mask=pkt_clean.mol_a_valid_mask,
+        target_ids=tids, heavy_mask=pkt_clean.mol_a_heavy_mask, aim_direct=pkt_clean.mol_a_aim_direct,
+        coords=pkt_clean.mol_a_coords, fp_2d=pkt_clean.mol_a_fp2d, is_zeroed=True,
+    )["pred"]
+    p_base = heads.predict_benchmark("moleculeace", h_real, target_ids=tids, is_zeroed=True)["pred"]
+    assert torch.allclose(p_zero, p_base, atol=1e-6), "is_zeroed=True did not zero MoleculeACE molecular branches!"
+
+    # Pairwise cliff loss + gradient flow through 3D RBF, AIMNet2, and 2D ECFP branches
+    heads.train()
+    pred_tr = heads.predict_benchmark(
+        "moleculeace", h_real, atom_states=a_st, atom_mask=pkt_clean.mol_a_valid_mask,
+        target_ids=tids, heavy_mask=pkt_clean.mol_a_heavy_mask, aim_direct=pkt_clean.mol_a_aim_direct,
+        coords=pkt_clean.mol_a_coords, fp_2d=pkt_clean.mol_a_fp2d, is_zeroed=False,
+    )
+    loss_vec = compute_task_loss_per_sample(
+        "moleculeace",
+        pred_tr,
+        {
+            "y_reg": torch.tensor([1.5, -1.2], dtype=torch.float32),
+            "target_ids": tids,
+            "cliff_mols": torch.tensor([1, 1], dtype=torch.long),
+        },
+    )
+    assert loss_vec.shape == (2,) and torch.isfinite(loss_vec).all() and (loss_vec > 0).all()
+    loss_vec.mean().backward()
+    assert heads.moleculeace_fp_gamma.grad is not None and heads.moleculeace_fp_gamma.grad.abs().item() > 0
+    assert heads.moleculeace_atom_gamma.grad is not None and heads.moleculeace_atom_gamma.grad.abs().item() > 0
+    assert heads.moleculeace_t_gate.weight.grad is not None and heads.moleculeace_t_gate.weight.grad.abs().sum().item() > 0
+
+    # 4. MoleculeACEStats standardization round-trip & matched same-target pair sampling
+    dummy_recs = [
+        {"benchmark": "moleculeace", "target_value": 6.0, "metadata": {"target_name": "CHEMBL204_Ki", "smiles": "Cc1ccccc1", "cliff_mol": 1}},
+        {"benchmark": "moleculeace", "target_value": 8.0, "metadata": {"target_name": "CHEMBL204_Ki", "smiles": "Clc1ccccc1", "cliff_mol": 1}},
+        {"benchmark": "moleculeace", "target_value": 5.0, "metadata": {"target_name": "CHEMBL234_Ki", "smiles": "CCOc1ccccc1", "cliff_mol": 0}},
+        {"benchmark": "moleculeace", "target_value": 9.0, "metadata": {"target_name": "CHEMBL234_Ki", "smiles": "CC(C)Oc1ccccc1", "cliff_mol": 1}},
+    ]
+    mstats = MoleculeACEStats.fit(dummy_recs)
+    assert mstats.active and abs(mstats.means["CHEMBL204_Ki"] - 7.0) < 1e-6 and abs(mstats.stds["CHEMBL204_Ki"] - 1.0) < 1e-6
+    z_v = mstats.normalize(8.5, "CHEMBL204_Ki")
+    assert abs(mstats.denormalize(z_v, "CHEMBL204_Ki") - 8.5) < 1e-6
+    sampler = BalancedBenchmarkBatchSampler(dummy_recs, batch_size=4, seed=42)
+    b0 = next(iter(sampler))
+    assert len(b0) == 4
+    # First pair (b0[0], b0[1]) MUST share the same receptor target!
+    assert dummy_recs[b0[0]]["metadata"]["target_name"] == dummy_recs[b0[1]]["metadata"]["target_name"]
+
+
 if __name__ == "__main__":
     import tempfile
 
@@ -1171,6 +1315,10 @@ if __name__ == "__main__":
         (
             "test_v21_qm9_moleculeace_atom_heads_and_grpo_sft_anchor",
             test_v21_qm9_moleculeace_atom_heads_and_grpo_sft_anchor,
+        ),
+        (
+            "test_v22_moleculeace_cliff_architecture_and_zero_perturbation_fix",
+            test_v22_moleculeace_cliff_architecture_and_zero_perturbation_fix,
         ),
     ]
     for _name, _fn in _tests:

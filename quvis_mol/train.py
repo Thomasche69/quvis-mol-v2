@@ -49,6 +49,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from quvis_mol.model import (
+    FP2D_DIM,
     QM9_PROPERTIES,
     VALID_ARMS,
     VALID_BRIDGES,
@@ -153,6 +154,102 @@ def parse_benchmark_list(raw: Sequence[str]) -> List[str]:
 # Feature Cache Loader (`src/encoders.py` `.pt` caches + `molecules.jsonl`)
 # ---------------------------------------------------------------------------
 
+_RDKIT_FP2D_CACHE_READY: Optional[bool] = None
+_RDKIT_MORGAN_GEN: Any = None
+_RDKIT_SMARTS_CACHE: Dict[str, Any] = {}
+
+
+def compute_fp2d_vector(smiles: str) -> Optional[np.ndarray]:
+    """Compute 2231-dim discrete 2D substructure + MedChem descriptor vector for MoleculeACE:
+      - 2048 log1p-count chiral Morgan ECFP4 (radius=2)
+      -  167 MACCS structural keys
+      -   16 normalized MedChem descriptors (MW, LogP, TPSA, HBD, HBA, RotB, Arom/Aliph rings,
+             Fsp3, HeavyCount, FormalCharge, QED, basic amines, carboxylic acids, amidines, halogens)
+    """
+    global _RDKIT_FP2D_CACHE_READY, _RDKIT_MORGAN_GEN
+    if not smiles:
+        return None
+    if _RDKIT_FP2D_CACHE_READY is False:
+        return None
+    try:
+        from rdkit import Chem, RDLogger  # type: ignore
+        from rdkit.Chem import Descriptors, MACCSkeys, QED, rdMolDescriptors  # type: ignore
+
+        if _RDKIT_FP2D_CACHE_READY is None:
+            RDLogger.DisableLog("rdApp.*")
+            try:
+                from rdkit.Chem import rdFingerprintGenerator  # type: ignore
+
+                _RDKIT_MORGAN_GEN = rdFingerprintGenerator.GetMorganGenerator(
+                    radius=2, fpSize=2048, includeChirality=True
+                )
+            except Exception:
+                _RDKIT_MORGAN_GEN = None
+            for nm, sma in (
+                ("basic_amine", "[NX3;H2,H1,H0;!$(NC=O);!$(NS=O);!$(N=*);!$(n)]"),
+                ("acid", "C(=O)[OX2H1,OX1-]"),
+                ("amidine", "[CX3](=[NX2])[NX3]"),
+                ("halogen", "[F,Cl,Br,I]"),
+            ):
+                _RDKIT_SMARTS_CACHE[nm] = Chem.MolFromSmarts(sma)
+            _RDKIT_FP2D_CACHE_READY = True
+
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            return None
+
+        if _RDKIT_MORGAN_GEN is not None:
+            ecfp = np.log1p(_RDKIT_MORGAN_GEN.GetCountFingerprintAsNumPy(mol).astype(np.float32))
+        else:
+            from rdkit.Chem import AllChem  # type: ignore
+
+            fp_c = AllChem.GetHashedMorganFingerprint(mol, 2, nBits=2048, useChirality=True)
+            ecfp = np.zeros((2048,), dtype=np.float32)
+            for k, v in fp_c.GetNonzeroElements().items():
+                ecfp[int(k) % 2048] = math.log1p(float(v))
+
+        maccs_bv = MACCSkeys.GenMACCSKeys(mol)
+        maccs = np.zeros((167,), dtype=np.float32)
+        for bit_i in maccs_bv.GetOnBits():
+            if 0 <= bit_i < 167:
+                maccs[bit_i] = 1.0
+
+        mw = float(Descriptors.MolWt(mol)) / 500.0
+        logp = float(Descriptors.MolLogP(mol)) / 5.0
+        tpsa = float(rdMolDescriptors.CalcTPSA(mol)) / 150.0
+        hbd = float(rdMolDescriptors.CalcNumHBD(mol)) / 5.0
+        hba = float(rdMolDescriptors.CalcNumHBA(mol)) / 10.0
+        rot = float(rdMolDescriptors.CalcNumRotatableBonds(mol)) / 10.0
+        arom = float(rdMolDescriptors.CalcNumAromaticRings(mol)) / 5.0
+        aliph = float(rdMolDescriptors.CalcNumAliphaticRings(mol)) / 5.0
+        fsp3 = float(rdMolDescriptors.CalcFractionCSP3(mol))
+        heavy = float(mol.GetNumHeavyAtoms()) / 40.0
+        fchg = float(Chem.GetFormalCharge(mol)) / 2.0
+        try:
+            qed_v = float(QED.qed(mol))
+        except Exception:
+            qed_v = 0.5
+        n_amine = float(len(mol.GetSubstructMatches(_RDKIT_SMARTS_CACHE["basic_amine"]))) / 3.0 if _RDKIT_SMARTS_CACHE.get("basic_amine") else 0.0
+        n_acid = float(len(mol.GetSubstructMatches(_RDKIT_SMARTS_CACHE["acid"]))) / 2.0 if _RDKIT_SMARTS_CACHE.get("acid") else 0.0
+        n_amid = float(len(mol.GetSubstructMatches(_RDKIT_SMARTS_CACHE["amidine"]))) / 2.0 if _RDKIT_SMARTS_CACHE.get("amidine") else 0.0
+        n_hal = float(len(mol.GetSubstructMatches(_RDKIT_SMARTS_CACHE["halogen"]))) / 4.0 if _RDKIT_SMARTS_CACHE.get("halogen") else 0.0
+        medchem = np.clip(
+            np.array(
+                [mw, logp, tpsa, hbd, hba, rot, arom, aliph, fsp3, heavy, fchg, qed_v, n_amine, n_acid, n_amid, n_hal],
+                dtype=np.float32,
+            ),
+            -5.0,
+            5.0,
+        )
+        out = np.concatenate([ecfp, maccs, medchem], axis=0)
+        assert out.shape[0] == FP2D_DIM
+        return out
+    except Exception:
+        if _RDKIT_FP2D_CACHE_READY is None:
+            _RDKIT_FP2D_CACHE_READY = False
+        return None
+
+
 class FeatureCacheStore:
     """Unified read-only feature cache merging `molecules.jsonl` geometry with
     all encoder `.pt` caches (`unimol2`, `mace`, `pet_rho`, `aimnet2`).
@@ -190,6 +287,18 @@ class FeatureCacheStore:
             candidates.append(root_mol)
 
         for path in candidates:
+            is_molace_path = "moleculeace" in str(path.parent.name).lower()
+            fp2d_cache_path = path.parent / "molecules_fp2d.pt"
+            fp2d_disk: Dict[str, torch.Tensor] = {}
+            fp2d_dirty = False
+            if is_molace_path and fp2d_cache_path.exists():
+                try:
+                    loaded_fp = torch.load(fp2d_cache_path, map_location="cpu", weights_only=False)
+                    if isinstance(loaded_fp, dict):
+                        fp2d_disk = loaded_fp
+                except Exception:
+                    fp2d_disk = {}
+
             with open(path, "r", encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
@@ -202,16 +311,41 @@ class FeatureCacheStore:
                         slot["z"] = torch.tensor(rec["atomic_numbers"], dtype=torch.long)
                     if "coords" in rec and "pos" not in slot:
                         slot["pos"] = torch.tensor(rec["coords"], dtype=torch.float32)
+                    if "formal_charge" in rec and "formal_charge" not in slot:
+                        slot["formal_charge"] = float(rec["formal_charge"])
                     if "smiles" in rec and "smiles" not in slot:
                         slot["smiles"] = rec["smiles"]
                     if "canonical_smiles" in rec and "canonical_smiles" not in slot:
                         slot["canonical_smiles"] = rec["canonical_smiles"]
+                    if "isomeric_smiles" in rec and "isomeric_smiles" not in slot:
+                        slot["isomeric_smiles"] = rec["isomeric_smiles"]
                     # Only load frozen physics-engine encoder_conformer_energies_kcal (never DFT labels!)
                     ce = rec.get("encoder_conformer_energies_kcal")
                     if ce is None and isinstance(rec.get("metadata"), dict):
                         ce = rec["metadata"].get("encoder_conformer_energies_kcal")
                     if ce is not None and "encoder_conformer_energies_kcal" not in slot:
                         slot["encoder_conformer_energies_kcal"] = torch.tensor(ce, dtype=torch.float32)
+
+                    # Compute & cache discrete 2D ECFP4 + MACCS + MedChem features strictly for MoleculeACE
+                    rec_bm = canonical_benchmark(str(rec.get("benchmark", "")))
+                    if (is_molace_path or rec_bm == "moleculeace") and "fp_2d" not in slot:
+                        if mid in fp2d_disk:
+                            slot["fp_2d"] = fp2d_disk[mid].float()
+                        else:
+                            smi_src = str(rec.get("isomeric_smiles") or rec.get("smiles") or rec.get("canonical_smiles") or "")
+                            vec = compute_fp2d_vector(smi_src)
+                            if vec is not None:
+                                t_fp = torch.from_numpy(vec)
+                                slot["fp_2d"] = t_fp
+                                fp2d_disk[mid] = t_fp.half()
+                                fp2d_dirty = True
+
+            if is_molace_path and fp2d_dirty and fp2d_disk:
+                try:
+                    torch.save(fp2d_disk, fp2d_cache_path)
+                    logger.info("Cached %d 2D ECFP4+MedChem vectors -> %s", len(fp2d_disk), fp2d_cache_path)
+                except Exception as exc:
+                    logger.warning("Could not write fp2d cache %s (%s); continuing in memory.", fp2d_cache_path, exc)
 
     @staticmethod
     def _classify_encoder_hint(path: Path) -> str:
@@ -256,6 +390,8 @@ class FeatureCacheStore:
                     slot["mace_forces"] = v
                 elif kl in ("energy", "e"):
                     slot["mace_energy"] = v
+                elif kl == "valid":
+                    slot["mace_valid"] = bool(v)
                 elif kl in ("coords", "pos", "positions") and "pos" not in slot:
                     slot["pos"] = v
                 continue
@@ -574,6 +710,94 @@ class QM9Stats:
         return preds * stds + means
 
 
+@dataclass
+class MoleculeACEStats:
+    """Per-target `(mean, std)` standardization fitted STRICTLY on MoleculeACE training records.
+
+    Eliminates per-target pKi offset bias (`target_bias` stuck at 7.0) and normalizes MoleculeACE's
+    loss variance to unit scale (`sigma = 1.0`, matching `QM9Stats` inside Kendall-Gal weighting).
+    Defaults to identity (`mean=0, std=1`) for 100% backward compatibility with v2.0/v2.1 checkpoints.
+    """
+
+    means: Dict[str, float]
+    stds: Dict[str, float]
+    global_mean: float = 0.0
+    global_std: float = 1.0
+    active: bool = False
+
+    @classmethod
+    def identity(cls) -> "MoleculeACEStats":
+        return cls(means={}, stds={}, global_mean=0.0, global_std=1.0, active=False)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "means": dict(self.means),
+            "stds": dict(self.stds),
+            "global_mean": float(self.global_mean),
+            "global_std": float(self.global_std),
+            "active": bool(self.active),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Optional[Dict[str, Any]]) -> "MoleculeACEStats":
+        if not d or not d.get("active", False):
+            return cls.identity()
+        return cls(
+            means={str(k): float(v) for k, v in (d.get("means") or {}).items()},
+            stds={str(k): max(float(v), 1e-6) for k, v in (d.get("stds") or {}).items()},
+            global_mean=float(d.get("global_mean", 0.0)),
+            global_std=max(float(d.get("global_std", 1.0)), 1e-6),
+            active=True,
+        )
+
+    @classmethod
+    def fit(cls, train_records: Sequence[Dict[str, Any]]) -> "MoleculeACEStats":
+        by_t: Dict[str, List[float]] = defaultdict(list)
+        all_vals: List[float] = []
+        for rec in train_records:
+            if canonical_benchmark(rec.get("benchmark", "")) != "moleculeace":
+                continue
+            meta = rec.get("metadata") or {}
+            t_name = str(meta.get("target_name", ""))
+            tv = rec.get("target_value")
+            if tv is None:
+                tv = meta.get("y")
+            if tv is None:
+                continue
+            v = float(tv)
+            if math.isfinite(v):
+                by_t[t_name].append(v)
+                all_vals.append(v)
+        if not all_vals:
+            return cls.identity()
+        g_arr = np.asarray(all_vals, dtype=np.float64)
+        g_mean = float(np.mean(g_arr))
+        g_std = float(np.std(g_arr)) if len(g_arr) > 1 else 1.0
+        g_std = g_std if g_std > 1e-6 else 1.0
+        means: Dict[str, float] = {}
+        stds: Dict[str, float] = {}
+        for t_name, vals in by_t.items():
+            arr = np.asarray(vals, dtype=np.float64)
+            means[t_name] = float(np.mean(arr))
+            s = float(np.std(arr)) if len(arr) > 1 else g_std
+            stds[t_name] = s if s > 1e-6 else g_std
+        return cls(means=means, stds=stds, global_mean=g_mean, global_std=g_std, active=True)
+
+    def normalize(self, val: float, target_name: str) -> float:
+        if not self.active or not math.isfinite(val):
+            return float(val)
+        m = self.means.get(target_name, self.global_mean)
+        s = self.stds.get(target_name, self.global_std)
+        return (float(val) - m) / max(s, 1e-6)
+
+    def denormalize(self, val: float, target_name: str) -> float:
+        if not self.active or not math.isfinite(val):
+            return float(val)
+        m = self.means.get(target_name, self.global_mean)
+        s = self.stds.get(target_name, self.global_std)
+        return float(val) * max(s, 1e-6) + m
+
+
 def parse_qm9_targets(rec: Dict[str, Any]) -> Tuple[List[float], List[bool]]:
     """Extract ordered 5-vector `[mu, homo, lumo, gap, alpha]` and validity mask."""
     vec = [0.0] * len(QM9_PROPERTIES)
@@ -735,6 +959,7 @@ class QuantumMolDataset(Dataset):
         target_vocab: Optional[Dict[str, int]] = None,
         mol_id_override: Optional[Sequence[List[str]]] = None,
         seed: int = 42,
+        moleculeace_stats: Optional[MoleculeACEStats] = None,
     ) -> None:
         self.records = list(records)
         self.cache = cache
@@ -743,6 +968,7 @@ class QuantumMolDataset(Dataset):
         self.target_vocab = target_vocab or {"<unk>": 0}
         self.mol_id_override = list(mol_id_override) if mol_id_override is not None else None
         self.seed = int(seed)
+        self.moleculeace_stats = moleculeace_stats or MoleculeACEStats.identity()
 
     def __len__(self) -> int:
         return len(self.records)
@@ -772,6 +998,7 @@ class QuantumMolDataset(Dataset):
         # Parse benchmark-specific structured numeric labels
         y_cls = float("nan")
         y_reg = float("nan")
+        y_reg_raw = float("nan")
         y_qm9 = [0.0] * len(QM9_PROPERTIES)
         y_qm9_raw = [0.0] * len(QM9_PROPERTIES)
         y_qm9_mask = [False] * len(QM9_PROPERTIES)
@@ -790,6 +1017,7 @@ class QuantumMolDataset(Dataset):
                 de = float(meta["energy_a_kcal"]) - float(meta["energy_b_kcal"])
             if de is not None:
                 y_reg = float(de)
+                y_reg_raw = float(de)
         elif bm in ("chiral_mirror", "chiral_axial", "seechem_3d"):
             if tv is not None:
                 y_cls = float(int(tv))
@@ -810,9 +1038,10 @@ class QuantumMolDataset(Dataset):
                 candidate_sites = [int(i) for i in cand_raw]
         elif bm == "moleculeace":
             if tv is not None:
-                y_reg = float(tv)
+                y_reg_raw = float(tv)
             elif meta.get("y") is not None:
-                y_reg = float(meta["y"])
+                y_reg_raw = float(meta["y"])
+            y_reg = self.moleculeace_stats.normalize(y_reg_raw, target_name)
             target_id = int(self.target_vocab.get(target_name, 0))
 
         # Mirror pair grouping identifier for chiral Mirror Consistency Rate
@@ -837,6 +1066,7 @@ class QuantumMolDataset(Dataset):
             "smiles": smiles,
             "y_cls": y_cls,
             "y_reg": y_reg,
+            "y_reg_raw": y_reg_raw,
             "y_qm9": y_qm9,
             "y_qm9_raw": y_qm9_raw,
             "y_qm9_mask": y_qm9_mask,
@@ -883,10 +1113,12 @@ class QuantumBatchCollator:
         # Build structured target tensors
         y_cls = torch.tensor([it["y_cls"] for it in items], dtype=torch.float32)
         y_reg = torch.tensor([it["y_reg"] for it in items], dtype=torch.float32)
+        y_reg_raw = torch.tensor([it.get("y_reg_raw", it["y_reg"]) for it in items], dtype=torch.float32)
         y_qm9 = torch.tensor([it["y_qm9"] for it in items], dtype=torch.float32)
         y_qm9_raw = torch.tensor([it["y_qm9_raw"] for it in items], dtype=torch.float32)
         y_qm9_mask = torch.tensor([it["y_qm9_mask"] for it in items], dtype=torch.bool)
         target_ids = torch.tensor([it["target_id"] for it in items], dtype=torch.long)
+        cliff_mols_t = torch.tensor([it["cliff_mol"] for it in items], dtype=torch.long)
 
         # Build atom-level site masks for regiosqm (padded to max atoms in mol_a)
         n_a_list: List[int] = []
@@ -943,6 +1175,7 @@ class QuantumBatchCollator:
                 "y_cls": y_cls,
                 "y_cls_mask": torch.isfinite(y_cls),
                 "y_reg": y_reg,
+                "y_reg_raw": y_reg_raw,
                 "y_reg_mask": torch.isfinite(y_reg),
                 "y_qm9": y_qm9,
                 "y_qm9_raw": y_qm9_raw,
@@ -950,6 +1183,7 @@ class QuantumBatchCollator:
                 "site_mask": site_mask,
                 "candidate_mask": candidate_mask,
                 "target_ids": target_ids,
+                "cliff_mols": cliff_mols_t,
             },
         }
 
@@ -968,7 +1202,9 @@ class QuantumBatchCollator:
             for it in items:
                 p_str = self._format_prompt(it["prompt_text"])
                 p_ids = self.tokenizer.encode(p_str, add_special_tokens=False)
-                if self.include_targets_in_lm and it["target_text"]:
+                # Mask noisy 3-decimal ChEMBL assay digits on moleculeace (never evaluated via text gen!)
+                use_lm_tgt = self.include_targets_in_lm and bool(it["target_text"]) and (it["benchmark"] != "moleculeace")
+                if use_lm_tgt:
                     t_str = f"{it['target_text']}<|im_end|>"
                     t_ids = self.tokenizer.encode(t_str, add_special_tokens=False)
                     if eos_id is not None and (not t_ids or t_ids[-1] != eos_id):
@@ -1050,6 +1286,58 @@ class BalancedBenchmarkBatchSampler(Sampler[List[int]]):
         self.probs = weights / weights.sum()
         self.num_batches = max(self.total_samples // max(self.batch_size, 1), len(self.bm_names))
 
+        # Precompute intra-target matched cliff/analog partners for MoleculeACE pairwise cliff loss!
+        self._ace_by_target: Dict[str, List[int]] = defaultdict(list)
+        self._ace_idx_to_target: Dict[int, str] = {}
+        self._ace_partners: Dict[int, List[int]] = {}
+        if "moleculeace" in self.by_bm and len(self.by_bm["moleculeace"]) >= 2:
+            for g_idx in self.by_bm["moleculeace"]:
+                meta = records[g_idx].get("metadata") or {}
+                t_name = str(meta.get("target_name", ""))
+                self._ace_by_target[t_name].append(g_idx)
+                self._ace_idx_to_target[g_idx] = t_name
+            self._build_moleculeace_cliff_partners(records)
+
+    def _build_moleculeace_cliff_partners(self, records: Sequence[Dict[str, Any]]) -> None:
+        """Build fast within-target structural neighbor / activity-cliff partner lookup via Morgan Tanimoto."""
+        try:
+            from rdkit import Chem, DataStructs, RDLogger  # type: ignore
+            from rdkit.Chem import AllChem  # type: ignore
+
+            RDLogger.DisableLog("rdApp.*")
+        except Exception:
+            return
+
+        for t_name, idxs in self._ace_by_target.items():
+            if len(idxs) < 2:
+                continue
+            fps = []
+            ys = []
+            valid_idxs = []
+            for g_idx in idxs:
+                meta = records[g_idx].get("metadata") or {}
+                smi = str(meta.get("smiles") or records[g_idx].get("smiles") or "")
+                mol = Chem.MolFromSmiles(smi) if smi else None
+                if mol is None:
+                    continue
+                fps.append(AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=1024))
+                tv = records[g_idx].get("target_value")
+                ys.append(float(tv) if tv is not None else float(meta.get("y", 7.0)))
+                valid_idxs.append(g_idx)
+            n_t = len(valid_idxs)
+            if n_t < 2:
+                continue
+            ys_arr = np.asarray(ys, dtype=np.float64)
+            for loc_i in range(n_t):
+                sims = np.asarray(DataStructs.BulkTanimotoSimilarity(fps[loc_i], fps), dtype=np.float64)
+                sims[loc_i] = -1.0
+                dy = np.abs(ys_arr - ys_arr[loc_i])
+                cliff_score = np.where(sims >= 0.40, sims * (1.0 + 0.8 * np.minimum(dy, 3.0)), sims * 0.5)
+                top_k = min(8, n_t - 1)
+                top_loc = np.argpartition(-cliff_score, top_k - 1)[:top_k]
+                top_loc = top_loc[np.argsort(-cliff_score[top_loc])]
+                self._ace_partners[valid_idxs[loc_i]] = [valid_idxs[int(j)] for j in top_loc]
+
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
 
@@ -1062,6 +1350,38 @@ class BalancedBenchmarkBatchSampler(Sampler[List[int]]):
         orders = {b: rng.permutation(self.by_bm[b]).tolist() for b in self.bm_names}
 
         def _draw(bm: str, k: int) -> List[int]:
+            if bm == "moleculeace" and k >= 2 and self._ace_by_target:
+                out_pairs: List[int] = []
+                n_pairs = k // 2
+                pool = self.by_bm[bm]
+                for _ in range(n_pairs):
+                    if cursors[bm] >= len(orders[bm]):
+                        orders[bm] = rng.permutation(pool).tolist()
+                        cursors[bm] = 0
+                    anchor = orders[bm][cursors[bm]]
+                    cursors[bm] += 1
+                    partners = self._ace_partners.get(anchor)
+                    partner: Optional[int] = None
+                    if partners and rng.random() < 0.65:
+                        partner = int(partners[int(rng.integers(0, len(partners)))])
+                    else:
+                        t_pool = self._ace_by_target.get(self._ace_idx_to_target.get(anchor, ""), [])
+                        if len(t_pool) >= 2:
+                            cand = int(t_pool[int(rng.integers(0, len(t_pool)))])
+                            if cand == anchor:
+                                cand = int(t_pool[(t_pool.index(anchor) + 1) % len(t_pool)])
+                            partner = cand
+                    out_pairs.append(anchor)
+                    if partner is not None:
+                        out_pairs.append(partner)
+                while len(out_pairs) < k:
+                    if cursors[bm] >= len(orders[bm]):
+                        orders[bm] = rng.permutation(pool).tolist()
+                        cursors[bm] = 0
+                    out_pairs.append(orders[bm][cursors[bm]])
+                    cursors[bm] += 1
+                return out_pairs[:k]
+
             out: List[int] = []
             pool = self.by_bm[bm]
             while len(out) < k:
@@ -1155,6 +1475,7 @@ def evaluate_validation(
     qm9_stats: QM9Stats,
     dtype_amp: torch.dtype,
     use_amp: bool,
+    moleculeace_stats: Optional[MoleculeACEStats] = None,
 ) -> Dict[str, Any]:
     """Run fast validation pass and compute per-benchmark metrics + composite `val_score`."""
     was_training = model.training
@@ -1229,10 +1550,13 @@ def evaluate_validation(
                         buckets[bm]["top2"].append(1.0 if any(t in sites for t in top_idx) else 0.0)
                 elif bm == "moleculeace":
                     pred = bpred["pred"].cpu().numpy()
-                    y_r = targets["y_reg"][idxs].numpy()
+                    y_raw_t = targets.get("y_reg_raw", targets["y_reg"])[idxs].numpy()
                     cliffs = [batch["cliff_mols"][i] for i in idxs]
-                    buckets[bm]["pred"].extend(pred.tolist())
-                    buckets[bm]["true"].extend(y_r.tolist())
+                    tnames = [batch["target_names"][i] for i in idxs]
+                    mstats = moleculeace_stats or MoleculeACEStats.identity()
+                    denorm_preds = [mstats.denormalize(float(p), tn) for p, tn in zip(pred.tolist(), tnames)]
+                    buckets[bm]["pred"].extend(denorm_preds)
+                    buckets[bm]["true"].extend(y_raw_t.tolist())
                     buckets[bm]["cliff"].extend(cliffs)
     finally:
         model.clear_bridge_context()
@@ -1762,6 +2086,7 @@ def train_stage3_grpo(
     scaler: Optional[Any] = None,
     eval_every: int = 25,
     anchor_loader: Optional[DataLoader] = None,
+    moleculeace_stats: Optional[MoleculeACEStats] = None,
 ) -> Dict[str, Any]:
     """Run Stage-3 Physics-Verified GRPO / RLVR training loop with atomic checkpointing."""
     lr = args.lr if args.lr is not None else 5e-5
@@ -1794,6 +2119,7 @@ def train_stage3_grpo(
             "benchmarks": list(benchmarks),
             "model_config": model.cfg.to_dict(),
             "qm9_stats": qm9_stats.to_dict(),
+            "moleculeace_stats": (moleculeace_stats or MoleculeACEStats.identity()).to_dict(),
             "target_vocab": target_vocab,
             "model_state": model.trainable_state_dict(),
             "best_grpo_reward": float(ema_reward if ema_reward is not None else score_val),
@@ -1866,6 +2192,7 @@ def train_stage3_grpo(
                         qm9_stats=qm9_stats,
                         dtype_amp=dtype_amp,
                         use_amp=use_amp,
+                        moleculeace_stats=moleculeace_stats,
                     )
                     cand_score = 0.5 * float(ema_reward) + 0.5 * float(val_info["val_score"])
                     val_rec = {
@@ -1963,8 +2290,9 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
 
     all_train_records = load_task_records(data_dir, benchmarks, split="train")
     all_val_records = load_task_records(data_dir, benchmarks, split="val")
-    # Fit QM9 standardizer and MoleculeACE target vocab strictly on full train split (zero leakage!)
+    # Fit QM9 & MoleculeACE standardizers and target vocab strictly on full train split (zero leakage!)
     qm9_stats = QM9Stats.fit(all_train_records)
+    moleculeace_stats = MoleculeACEStats.fit(all_train_records)
     target_vocab = build_moleculeace_target_vocab(all_train_records)
 
     anchor_records: List[Dict[str, Any]] = []
@@ -2035,12 +2363,24 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             raise FileNotFoundError(f"--init-packer-from checkpoint not found: {init_path}")
         src_ckpt = torch.load(init_path, map_location="cpu", weights_only=False)
         src_state = src_ckpt.get("model_state", src_ckpt)
-        packer_state = {k: v for k, v in src_state.items() if k.startswith("packer.")}
-        missing_p, unexpected_p = model.load_state_dict(packer_state, strict=False)
+        cur_state = model.state_dict()
+        # Transfer Stage-1 packer.* AND shape-compatible heads.moleculeace_* (2D ECFP + 3D heavy-atom cliff encoder!)
+        transfer_state = {
+            k: v
+            for k, v in src_state.items()
+            if (k.startswith("packer.") or k.startswith("heads.moleculeace_"))
+            and k in cur_state
+            and tuple(v.shape) == tuple(cur_state[k].shape)
+        }
+        missing_p, unexpected_p = model.load_state_dict(transfer_state, strict=False)
+        n_packer = sum(1 for k in transfer_state if k.startswith("packer."))
+        n_ace = sum(1 for k in transfer_state if k.startswith("heads.moleculeace_"))
         missing_packer = [k for k in missing_p if k.startswith("packer.")]
         logger.info(
-            "Stage-2 Alignment: initialized %d packer tensors from %s (missing_packer=%d, unexpected=%d)",
-            len(packer_state),
+            "Stage-2 Alignment: initialized %d packer + %d shape-matched MoleculeACE head tensors from %s "
+            "(missing_packer=%d, unexpected=%d)",
+            n_packer,
+            n_ace,
             init_path,
             len(missing_packer),
             len(unexpected_p),
@@ -2061,6 +2401,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         qm9_stats=qm9_stats,
         target_vocab=target_vocab,
         seed=args.seed,
+        moleculeace_stats=moleculeace_stats,
     )
     val_prompt_mode = "blind" if args.prompt_mode == "blind" else "with_smiles"
     val_ds = QuantumMolDataset(
@@ -2070,6 +2411,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         qm9_stats=qm9_stats,
         target_vocab=target_vocab,
         seed=args.seed + 1,
+        moleculeace_stats=moleculeace_stats,
     )
     train_collator = QuantumBatchCollator(
         mode=args.mode,
@@ -2133,6 +2475,10 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             model.load_trainable_state_dict(ckpt["model_state"])
             if ckpt.get("qm9_stats"):
                 qm9_stats = QM9Stats.from_dict(ckpt["qm9_stats"])
+            if ckpt.get("moleculeace_stats"):
+                moleculeace_stats = MoleculeACEStats.from_dict(ckpt["moleculeace_stats"])
+                train_ds.moleculeace_stats = moleculeace_stats
+                val_ds.moleculeace_stats = moleculeace_stats
             if ckpt.get("target_vocab"):
                 target_vocab = dict(ckpt["target_vocab"])
         optimizer = None
@@ -2196,6 +2542,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         "parameter_counts": param_counts,
         "hooked_layers": list(model.hooked_layers),
         "qm9_stats": qm9_stats.to_dict(),
+        "moleculeace_stats": moleculeace_stats.to_dict(),
         "target_vocab": target_vocab,
         "train_size": len(train_records),
         "val_size": len(val_records),
@@ -2214,6 +2561,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 qm9_stats=qm9_stats,
                 target_vocab=target_vocab,
                 seed=args.seed + 313,
+                moleculeace_stats=moleculeace_stats,
             )
             anchor_sampler = BalancedBenchmarkBatchSampler(
                 anchor_records,
@@ -2248,6 +2596,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             scaler=scaler,
             eval_every=eval_every,
             anchor_loader=anchor_loader,
+            moleculeace_stats=moleculeace_stats,
         )
 
     assert optimizer is not None and scheduler is not None
@@ -2263,6 +2612,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             "benchmarks": benchmarks,
             "model_config": model_cfg.to_dict(),
             "qm9_stats": qm9_stats.to_dict(),
+            "moleculeace_stats": moleculeace_stats.to_dict(),
             "target_vocab": target_vocab,
             "model_state": model.trainable_state_dict(),
             "optimizer_state": optimizer.state_dict(),
@@ -2303,7 +2653,13 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             #                     while ctx_cf is active! (Zero checkpoint recompute collision!)
             s_cf_detached: Optional[torch.Tensor] = None
             cf_gen_state: Optional[torch.Tensor] = None
-            do_cf_now = use_cf and ((global_step % max(int(args.cf_every), 1)) == 0)
+            # Skip MolPO shuffle Pass-2 ascent on moleculeace (prevents actively anti-training SMILES SAR!)
+            batch_bms_set = {canonical_benchmark(b) for b in batch["benchmarks"]}
+            do_cf_now = (
+                use_cf
+                and ((global_step % max(int(args.cf_every), 1)) == 0)
+                and (batch_bms_set != {"moleculeace"})
+            )
             if do_cf_now:
                 cf_gen_state = cf_gen.get_state()
                 with torch.no_grad():
@@ -2458,6 +2814,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                         qm9_stats=qm9_stats,
                         dtype_amp=dtype_amp,
                         use_amp=use_amp,
+                        moleculeace_stats=moleculeace_stats,
                     )
                     val_score = float(val_info["val_score"])
                     improved = val_score > best_val_score + 1e-6

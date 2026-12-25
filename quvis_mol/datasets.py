@@ -2312,6 +2312,40 @@ def _ensure_moleculeace_csvs(
     return resolved
 
 
+MOLECULEACE_TARGET_CONTEXT: Dict[str, str] = {
+    "CHEMBL204_Ki": "Thrombin (serine protease; S1 Asp189 salt-bridge pocket)",
+    "CHEMBL214_Ki": "Serotonin 5-HT1A receptor (aminergic GPCR; Asp3.32 salt bridge)",
+    "CHEMBL234_Ki": "Dopamine D3 receptor (aminergic GPCR; Asp3.32 + extended secondary pocket)",
+    "CHEMBL237_Ki": "Kappa opioid receptor (aminergic GPCR; Asp3.32 pocket)",
+    "CHEMBL262_Ki": "GSK-3beta serine/threonine kinase (ATP-hinge H-bond pocket)",
+    "CHEMBL287_Ki": "Sigma-1 receptor (Glu172 basic-amine pocket)",
+    "CHEMBL1871_Ki": "Androgen receptor (nuclear hormone steroid pocket)",
+    "CHEMBL218_EC50": "Cannabinoid CB1 receptor (lipid GPCR pocket)",
+    "CHEMBL219_Ki": "Dopamine D4 receptor (aminergic GPCR; Asp3.32 pocket)",
+    "CHEMBL228_Ki": "Serotonin transporter SERT (monoamine uptake site)",
+    "CHEMBL231_Ki": "Histamine H1 receptor (aminergic GPCR)",
+    "CHEMBL233_Ki": "Mu opioid receptor (GPCR; Asp3.32 pocket)",
+    "CHEMBL235_EC50": "PPAR-gamma nuclear receptor (acidic headgroup pocket)",
+    "CHEMBL236_Ki": "Delta opioid receptor (GPCR; Asp3.32 pocket)",
+    "CHEMBL238_Ki": "Dopamine transporter DAT (monoamine uptake site)",
+    "CHEMBL239_EC50": "12-lipoxygenase (non-heme iron active site)",
+    "CHEMBL244_Ki": "Coagulation factor Xa (serine protease; S1 Asp189 pocket)",
+    "CHEMBL264_Ki": "Histamine H3 receptor (aminergic GPCR)",
+    "CHEMBL2835_Ki": "JAK1 tyrosine kinase (ATP-hinge pocket)",
+    "CHEMBL2971_Ki": "JAK2 tyrosine kinase (ATP-hinge pocket)",
+    "CHEMBL3979_EC50": "PPAR-alpha nuclear receptor",
+    "CHEMBL4005_Ki": "PI3K-alpha lipid kinase (ATP-hinge + affinity pocket)",
+    "CHEMBL4203_Ki": "CLK4 kinase (ATP-hinge pocket)",
+    "CHEMBL4616_EC50": "Ghrelin receptor (peptide GPCR)",
+    "CHEMBL4792_Ki": "Orexin-2 receptor (GPCR)",
+    "CHEMBL1862_Ki": "ABL1 tyrosine kinase (ATP-hinge pocket)",
+    "CHEMBL2034_Ki": "Glucocorticoid receptor (nuclear hormone pocket)",
+    "CHEMBL2147_Ki": "PIM1 serine/threonine kinase (ATP-hinge pocket)",
+    "CHEMBL2366517_EC50": "Protease-activated receptor / GPCR target",
+    "CHEMBL2047_EC50": "Farnesoid X receptor FXR (nuclear receptor)",
+}
+
+
 def build_moleculeace(
     out_dir: Path,
     cache_dir: Path,
@@ -2333,6 +2367,8 @@ def build_moleculeace(
 
     for target_name, csv_path in target_files:
         logger.info("[moleculeace] Processing %s (%s) ...", target_name, csv_path.name)
+        target_desc = MOLECULEACE_TARGET_CONTEXT.get(target_name, target_name)
+        target_label_str = f"{target_name} ({target_desc})" if target_desc != target_name else target_name
         rows_raw: List[Dict[str, Any]] = []
         with open(csv_path, "r", encoding="utf-8") as f:
             reader = csv.DictReader(f)
@@ -2343,15 +2379,17 @@ def build_moleculeace(
                     continue
                 try:
                     y_raw = float(row["y"])
+                    exp_nm_str = row.get("exp_mean [nM]")
+                    exp_nm = float(exp_nm_str) if exp_nm_str else None
                     y_pki_str = row.get("y [pEC50/pKi]")
                     if y_pki_str is not None and str(y_pki_str).strip() != "":
                         y_pki = float(y_pki_str)
+                    elif exp_nm is not None and exp_nm > 0.0:
+                        y_pki = -math.log10(exp_nm * 1e-9)
                     else:
-                        # Standard MoleculeACE y is -log10(nM); pKi/pEC50 = y + 9.0
-                        y_pki = y_raw + 9.0 if y_raw < 0.0 else y_raw
+                        # Standard MoleculeACE y is -log10(nM); pKi/pEC50 = y + 9.0 unconditionally
+                        y_pki = y_raw + 9.0
                     cliff_mol = int(float(row.get("cliff_mol", 0)))
-                    exp_nm_str = row.get("exp_mean [nM]")
-                    exp_nm = float(exp_nm_str) if exp_nm_str else None
                 except Exception:
                     continue
                 if not math.isfinite(y_pki):
@@ -2397,18 +2435,24 @@ def build_moleculeace(
             )
 
         entries = list(dedup_by_group.values())
-        if max_per_target is not None and len(entries) > max_per_target:
-            # Deterministic stratified subsample preserving train/test & cliff_mol balance
-            entries.sort(
-                key=lambda x: deterministic_hash_key(
-                    f"{x['official_split']}:{x['cliff_mol']}:{x['group_id']}", seed
-                )
-            )
+        if max_per_target is not None and max_per_target > 0 and len(entries) > max_per_target:
+            # Exact 4-stratum stratified subsample preserving official train/test & cliff_mol ratios
+            def _strat_take(pool: List[Dict[str, Any]], quota: int) -> List[Dict[str, Any]]:
+                if len(pool) <= quota:
+                    return pool
+                c1 = [e for e in pool if e["cliff_mol"] == 1]
+                c0 = [e for e in pool if e["cliff_mol"] == 0]
+                c1.sort(key=lambda x: deterministic_hash_key(x["group_id"], seed))
+                c0.sort(key=lambda x: deterministic_hash_key(x["group_id"], seed + 17))
+                n1 = min(len(c1), max(1 if c1 else 0, int(round(quota * len(c1) / max(1, len(pool))))))
+                n0 = min(len(c0), quota - n1)
+                return c1[:n1] + c0[:n0]
+
             train_e = [e for e in entries if e["official_split"] == "train"]
             test_e = [e for e in entries if e["official_split"] == "test"]
             n_test = max(2, int(round(max_per_target * len(test_e) / max(1, len(entries)))))
             n_train = max(2, max_per_target - n_test)
-            entries = train_e[:n_train] + test_e[:n_test]
+            entries = _strat_take(train_e, n_train) + _strat_take(test_e, n_test)
 
         # Carve 10% of official train into val, stratified by cliff_mol
         train_group_to_cliff = {
@@ -2422,7 +2466,7 @@ def build_moleculeace(
 
         t_counts = {"train": 0, "val": 0, "test": 0, "cliff_test": 0, "embed_failed": embed_failed}
         for e_idx, e in enumerate(entries):
-            if e_idx > 0 and e_idx % 100 == 0:
+            if e_idx > 0 and e_idx % 200 == 0:
                 logger.info("[moleculeace] %s: embedded %d/%d molecules...", target_name, e_idx, len(entries))
             iso = e["iso"]
             if iso not in conformer_cache:
@@ -2430,7 +2474,7 @@ def build_moleculeace(
                     e["mol_no_h"],
                     seed=deterministic_int_seed(f"moleculeace:{iso}", seed),
                     optimize=True,
-                    max_iters=200,
+                    max_iters=400,
                 )
             mol_3d = conformer_cache[iso]
             if mol_3d is None:
@@ -2453,6 +2497,7 @@ def build_moleculeace(
                 isomeric_smi=iso,
                 metadata={
                     "target_name": target_name,
+                    "target_description": target_desc,
                     "cliff_mol": e["cliff_mol"],
                     "y": round(e["y_pki"], 6),
                     "y_raw": round(e["y_raw"], 6),
@@ -2471,18 +2516,19 @@ def build_moleculeace(
                     "mol_ids": [mol_id],
                     "prompt_with_smiles": (
                         f"Predict the binding potency (pKi / pEC50) of this compound against "
-                        f"target {target_name} (SMILES: {iso}). "
+                        f"target {target_label_str} (SMILES: {iso}). "
                         f"Answer with a single numerical value."
                     ),
                     "prompt_blind": (
                         f"Predict the binding potency (pKi / pEC50) of the compound encoded by "
-                        f"its 3D molecular embeddings against target {target_name}. "
+                        f"its molecular embeddings against target {target_label_str}. "
                         f"Answer with a single numerical value."
                     ),
                     "target_value": round(e["y_pki"], 6),
                     "target_text": f"{e['y_pki']:.3f}",
                     "metadata": {
                         "target_name": target_name,
+                        "target_description": target_desc,
                         "cliff_mol": e["cliff_mol"],
                         "y": round(e["y_pki"], 6),
                         "y_raw": round(e["y_raw"], 6),

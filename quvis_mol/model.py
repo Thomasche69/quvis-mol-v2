@@ -95,6 +95,7 @@ VALID_PERTURB_MODES: Tuple[str, ...] = (
 )
 
 QM9_PROPERTIES: Tuple[str, ...] = ("mu", "homo", "lumo", "gap", "alpha")
+FP2D_DIM: int = 2231  # 2048 log1p-count chiral Morgan ECFP4 + 167 MACCS + 16 normalized MedChem descriptors
 
 BENCHMARK_CANONICAL: Dict[str, str] = {
     "conformer_delta_e": "conformer_delta_e",
@@ -250,6 +251,12 @@ class ChemPacket:
     mol_a_valid_mask: Optional[torch.Tensor] = None  # (B, N_a_max) bool
     # Strictly pair-swap antisymmetric extensive pair stream (B, d_level) when pairs exist
     ext_pair: Optional[torch.Tensor] = None
+    # v2.2 MoleculeACE / anti-illusion fields (optional; zero impact on physics tasks)
+    is_zeroed: bool = False
+    mol_a_heavy_mask: Optional[torch.Tensor] = None  # (B, N_a_max) bool (Z > 1)
+    mol_a_aim_direct: Optional[torch.Tensor] = None  # (B, N_a_max, d_aim + 1) uncapped AIMNet2 + q
+    mol_a_coords: Optional[torch.Tensor] = None  # (B, N_a_max, 3) 3D coordinates for RBF edges
+    mol_a_fp2d: Optional[torch.Tensor] = None  # (B, FP2D_DIM) discrete 2D ECFP4 + MACCS + MedChem
 
     def detach_clone(self) -> "ChemPacket":
         return ChemPacket(
@@ -287,6 +294,27 @@ class ChemPacket:
                 if self.ext_pair is not None
                 else None
             ),
+            is_zeroed=self.is_zeroed,
+            mol_a_heavy_mask=(
+                self.mol_a_heavy_mask.clone()
+                if self.mol_a_heavy_mask is not None
+                else None
+            ),
+            mol_a_aim_direct=(
+                self.mol_a_aim_direct.detach().clone()
+                if self.mol_a_aim_direct is not None
+                else None
+            ),
+            mol_a_coords=(
+                self.mol_a_coords.detach().clone()
+                if self.mol_a_coords is not None
+                else None
+            ),
+            mol_a_fp2d=(
+                self.mol_a_fp2d.detach().clone()
+                if self.mol_a_fp2d is not None
+                else None
+            ),
         )
 
 
@@ -301,6 +329,7 @@ class BridgeOutput:
     pooled_state: torch.Tensor  # (B, d_level)
     injection_kv: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None
     has_chem: bool = True
+    is_zeroed: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1966,6 +1995,23 @@ class ChemFeaturePacker(nn.Module):
                     if packet.ext_pair is not None
                     else None
                 ),
+                is_zeroed=True,
+                mol_a_heavy_mask=packet.mol_a_heavy_mask,
+                mol_a_aim_direct=(
+                    torch.zeros_like(packet.mol_a_aim_direct)
+                    if packet.mol_a_aim_direct is not None
+                    else None
+                ),
+                mol_a_coords=(
+                    torch.zeros_like(packet.mol_a_coords)
+                    if packet.mol_a_coords is not None
+                    else None
+                ),
+                mol_a_fp2d=(
+                    torch.zeros_like(packet.mol_a_fp2d)
+                    if packet.mol_a_fp2d is not None
+                    else None
+                ),
             )
 
         if perturb_mode == "random_gaussian":
@@ -2013,6 +2059,19 @@ class ChemFeaturePacker(nn.Module):
                     if packet.ext_pair is not None
                     else None
                 ),
+                is_zeroed=False,
+                mol_a_heavy_mask=packet.mol_a_heavy_mask,
+                mol_a_aim_direct=(
+                    _match_noise(packet.mol_a_aim_direct, packet.mol_a_valid_mask)
+                    if packet.mol_a_aim_direct is not None
+                    else None
+                ),
+                mol_a_coords=packet.mol_a_coords,
+                mol_a_fp2d=(
+                    _match_noise(packet.mol_a_fp2d)
+                    if packet.mol_a_fp2d is not None
+                    else None
+                ),
             )
 
         if perturb_mode == "shuffle":
@@ -2053,9 +2112,114 @@ class ChemFeaturePacker(nn.Module):
                     if packet.ext_pair is not None
                     else None
                 ),
+                is_zeroed=False,
+                mol_a_heavy_mask=(
+                    packet.mol_a_heavy_mask[perm]
+                    if packet.mol_a_heavy_mask is not None
+                    else None
+                ),
+                mol_a_aim_direct=(
+                    packet.mol_a_aim_direct[perm]
+                    if packet.mol_a_aim_direct is not None
+                    else None
+                ),
+                mol_a_coords=(
+                    packet.mol_a_coords[perm]
+                    if packet.mol_a_coords is not None
+                    else None
+                ),
+                mol_a_fp2d=(
+                    packet.mol_a_fp2d[perm]
+                    if packet.mol_a_fp2d is not None
+                    else None
+                ),
             )
 
         return packet
+
+    def _extract_mol_a_side_aux(
+        self,
+        mol_a_list: Sequence[Optional[Dict[str, Any]]],
+        n_max: int,
+        mask_a: torch.Tensor,
+        device: torch.device,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, Optional[torch.Tensor]]:
+        """Extract MoleculeACE heavy-atom mask, uncapped AIMNet2+charge, 3D coords, and 2D ECFP/MedChem.
+
+        Strictly read-only side channels attached to `ChemPacket` — zero effect on `level_0/1/2`
+        or any physics/chiral/QM9/RegioSQM Pareto trunk.
+        """
+        B = len(mol_a_list)
+        heavy_mask = torch.zeros((B, n_max), dtype=torch.bool)
+        coords = torch.zeros((B, n_max, 3), dtype=torch.float32)
+        d_aim = int(self.fdims.aimnet_aim)
+        aim_direct = (
+            torch.zeros((B, n_max, d_aim + 1), dtype=torch.float32)
+            if (self.use_electronic and self.arm != "random_encoder")
+            else None
+        )
+        fp_2d_rows: List[Optional[torch.Tensor]] = []
+        any_fp = False
+
+        for b, md in enumerate(mol_a_list):
+            if md is None:
+                continue
+            z_raw = _first_present(md, ("z", "atomic_numbers", "numbers"))
+            if z_raw is not None:
+                z_t = _as_long_tensor(z_raw, torch.device("cpu")).view(-1)[:n_max]
+                n_cur = int(z_t.shape[0])
+                hv = z_t > 1
+                if hv.any():
+                    heavy_mask[b, :n_cur] = hv
+                else:
+                    heavy_mask[b, :n_cur] = True
+            else:
+                heavy_mask[b] = mask_a[b].cpu()
+
+            pos_raw = _first_present(md, ("pos", "coords", "positions"))
+            if pos_raw is not None:
+                p_t = _as_float_tensor(pos_raw, torch.device("cpu"))
+                if p_t.ndim == 2 and p_t.shape[-1] == 3:
+                    n_p = min(int(p_t.shape[0]), n_max)
+                    coords[b, :n_p] = p_t[:n_p]
+
+            if aim_direct is not None:
+                aim_raw = _first_present(md, ("aim", "aimnet_aim"))
+                if aim_raw is not None:
+                    a_t = _as_float_tensor(aim_raw, torch.device("cpu"))
+                    if a_t.ndim == 2:
+                        n_a = min(int(a_t.shape[0]), n_max)
+                        aim_direct[b, :n_a, :d_aim] = torch.asinh(_fit_last_dim(a_t[:n_a], d_aim))
+                q_raw = _first_present(md, ("charges", "partial_charges", "aimnet_charges"))
+                if q_raw is not None:
+                    q_t = _as_float_tensor(q_raw, torch.device("cpu")).view(-1)
+                    n_q = min(int(q_t.shape[0]), n_max)
+                    aim_direct[b, :n_q, d_aim] = q_t[:n_q].clamp(-5.0, 5.0)
+
+            fp_raw = md.get("fp_2d") if self.arm != "random_encoder" else None
+            if fp_raw is not None:
+                fp_t = _as_float_tensor(fp_raw, torch.device("cpu")).view(-1)
+                fp_2d_rows.append(_fit_last_dim(fp_t, FP2D_DIM))
+                any_fp = True
+            else:
+                fp_2d_rows.append(None)
+
+        heavy_mask = heavy_mask.to(device) & mask_a
+        empty_hv = ~heavy_mask.any(dim=1)
+        if empty_hv.any():
+            heavy_mask = torch.where(empty_hv.unsqueeze(1), mask_a, heavy_mask)
+
+        coords = coords.to(device)
+        if aim_direct is not None:
+            aim_direct = aim_direct.to(device) * mask_a.to(dtype=torch.float32).unsqueeze(-1)
+        fp_2d: Optional[torch.Tensor] = None
+        if any_fp:
+            fp_2d = torch.zeros((B, FP2D_DIM), dtype=torch.float32)
+            for b, r in enumerate(fp_2d_rows):
+                if r is not None:
+                    fp_2d[b] = r
+            fp_2d = fp_2d.to(device)
+        return heavy_mask, aim_direct, coords, fp_2d
 
     def forward(
         self,
@@ -2140,6 +2304,9 @@ class ChemFeaturePacker(nn.Module):
         ) = self._pack_single_side(mol_a_list, device=device, mirror_flip=mirror_flip)
         # Preserve clean per-atom representations for molecule A (e.g. RegioSQM20 pointer head)
         mol_a_atom_states = (a0 + a1 + a2) / 3.0
+        mol_a_heavy_mask, mol_a_aim_direct, mol_a_coords, mol_a_fp2d = self._extract_mol_a_side_aux(
+            mol_a_list, n_max=mask_a.shape[1], mask_a=mask_a, device=device
+        )
 
         a0_s = (a0 + self.slot_a_embed[0]) * mask_a.to(dtype=a0.dtype).unsqueeze(-1)
         a1_s = (a1 + self.slot_a_embed[1]) * mask_a.to(dtype=a1.dtype).unsqueeze(-1)
@@ -2236,6 +2403,11 @@ class ChemFeaturePacker(nn.Module):
                 mol_a_atom_states=mol_a_atom_states,
                 mol_a_valid_mask=mask_a,
                 ext_pair=None,
+                is_zeroed=False,
+                mol_a_heavy_mask=mol_a_heavy_mask,
+                mol_a_aim_direct=mol_a_aim_direct,
+                mol_a_coords=mol_a_coords,
+                mol_a_fp2d=mol_a_fp2d,
             )
             return self.apply_perturbation(packet, perturb_mode=perturb_mode, generator=generator)
 
@@ -2382,6 +2554,11 @@ class ChemFeaturePacker(nn.Module):
             mol_a_atom_states=mol_a_atom_states,
             mol_a_valid_mask=mask_a,
             ext_pair=ext_tok_pair,
+            is_zeroed=False,
+            mol_a_heavy_mask=mol_a_heavy_mask,
+            mol_a_aim_direct=mol_a_aim_direct,
+            mol_a_coords=mol_a_coords,
+            mol_a_fp2d=mol_a_fp2d,
         )
         return self.apply_perturbation(packet, perturb_mode=perturb_mode, generator=generator)
 
@@ -2585,6 +2762,8 @@ class Layer0MLPBridge(BaseChemBridge):
             tokens[:, 0, :] = tokens[:, 0, :] + packet.global_summary
 
         prefix_embeds = self.mlp(tokens) * self.prefix_scale * tok_mask.to(dtype=tokens.dtype).unsqueeze(-1)
+        if packet.is_zeroed:
+            prefix_embeds = torch.zeros_like(prefix_embeds)
         atom_states = (
             packet.mol_a_atom_states
             if packet.mol_a_atom_states is not None
@@ -2600,6 +2779,8 @@ class Layer0MLPBridge(BaseChemBridge):
             if packet.global_summary is not None
             else _masked_mean(fused, packet.atom_mask, dim=1)
         )
+        if packet.is_zeroed:
+            pooled = torch.zeros_like(pooled)
         return BridgeOutput(
             prefix_embeds=prefix_embeds,
             prefix_mask=tok_mask,
@@ -2608,6 +2789,7 @@ class Layer0MLPBridge(BaseChemBridge):
             pooled_state=pooled,
             injection_kv=None,
             has_chem=True,
+            is_zeroed=packet.is_zeroed,
         )
 
 
@@ -2762,6 +2944,8 @@ class QFormerBridge(BaseChemBridge):
             q[:, 0, :] = q[:, 0, :] + self.global_to_qformer(packet.global_summary)
 
         prefix_embeds = self.out_proj(q) * self.prefix_scale * q_mask.to(dtype=q.dtype).unsqueeze(-1)
+        if packet.is_zeroed:
+            prefix_embeds = torch.zeros_like(prefix_embeds)
         atom_states = (
             packet.mol_a_atom_states if packet.mol_a_atom_states is not None else packet.level_0
         )
@@ -2773,6 +2957,8 @@ class QFormerBridge(BaseChemBridge):
             if packet.global_summary is not None
             else _masked_mean(packet.level_2, packet.atom_mask, dim=1)
         )
+        if packet.is_zeroed:
+            pooled = torch.zeros_like(pooled)
         return BridgeOutput(
             prefix_embeds=prefix_embeds,
             prefix_mask=q_mask,
@@ -2781,6 +2967,7 @@ class QFormerBridge(BaseChemBridge):
             pooled_state=pooled,
             injection_kv=None,
             has_chem=True,
+            is_zeroed=packet.is_zeroed,
         )
 
 
@@ -3309,12 +3496,21 @@ class ChemDeepStackBridge(BaseChemBridge):
                 # Direct un-averaged residual slot for global extensive+chiral summary on token 0
                 tok = tok.clone()
                 tok[:, 0, :] = tok[:, 0, :] + self.global_level_projs[lvl_idx](packet.global_summary)
+            if packet.is_zeroed:
+                # Fix OOD bias bug: strictly zero post-resampler tokens so DeepStackGatedInjector's
+                # `has_nonzero_chem` evaluates to 0.0 and injects zero DC offset on normed-emb backbones!
+                tok = torch.zeros_like(tok)
             level_tokens.append(tok)
             injection_kv[lvl_idx] = (tok, tok_mask)
 
         # Lightweight Layer-0 prefix embeds from fused 3-level soft tokens
-        prefix_embeds = self.layer0_proj(torch.cat(level_tokens, dim=-1)) * self.prefix_scale
-        prefix_embeds = prefix_embeds * tok_mask.to(dtype=prefix_embeds.dtype).unsqueeze(-1)
+        if packet.is_zeroed:
+            prefix_embeds = torch.zeros(
+                (B, tok_mask.shape[1], self.d_llm), device=device, dtype=dtype
+            )
+        else:
+            prefix_embeds = self.layer0_proj(torch.cat(level_tokens, dim=-1)) * self.prefix_scale
+            prefix_embeds = prefix_embeds * tok_mask.to(dtype=prefix_embeds.dtype).unsqueeze(-1)
 
         atom_states = (
             packet.mol_a_atom_states if packet.mol_a_atom_states is not None else packet.level_0
@@ -3327,6 +3523,8 @@ class ChemDeepStackBridge(BaseChemBridge):
             if packet.global_summary is not None
             else _masked_mean(packet.level_2, packet.atom_mask, dim=1)
         )
+        if packet.is_zeroed:
+            pooled = torch.zeros_like(pooled)
         return BridgeOutput(
             prefix_embeds=prefix_embeds,
             prefix_mask=tok_mask,
@@ -3335,6 +3533,7 @@ class ChemDeepStackBridge(BaseChemBridge):
             pooled_state=pooled,
             injection_kv=injection_kv,
             has_chem=True,
+            is_zeroed=packet.is_zeroed,
         )
 
 
@@ -3448,6 +3647,57 @@ class AtomPointerHead(nn.Module):
         return logits
 
 
+class _HeavyAtomRBFCliffBlock(nn.Module):
+    """Heavy-atom distance-biased self-attention block (0-12 A RBF edge bias) for activity cliffs."""
+
+    def __init__(self, d_model: int = 128, num_heads: int = 4, num_rbf: int = 16, dropout: float = 0.15) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.num_heads = int(num_heads)
+        self.d_head = self.d_model // self.num_heads
+        self.norm1 = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, d_model * 3, bias=False)
+        self.out_proj = nn.Linear(d_model, d_model)
+        self.rbf_proj = nn.Linear(num_rbf, num_heads)
+        self.drop = nn.Dropout(dropout)
+        self.ffn = nn.Sequential(
+            nn.LayerNorm(d_model),
+            nn.Linear(d_model, d_model * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * 2, d_model),
+            nn.Dropout(dropout),
+        )
+
+    def forward(
+        self, x: torch.Tensor, rbf_edges: Optional[torch.Tensor], heavy_mask: torch.Tensor
+    ) -> torch.Tensor:
+        B, N, D = x.shape
+        H, Dh = self.num_heads, self.d_head
+        h = self.norm1(x)
+        qkv = self.qkv(h).view(B, N, 3, H, Dh)
+        q, k, v = qkv.unbind(dim=2)
+        q = q.transpose(1, 2)  # (B, H, N, Dh)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(float(Dh))
+        if rbf_edges is not None:
+            edge_bias = self.rbf_proj(rbf_edges).permute(0, 3, 1, 2)  # (B, H, N, N)
+            scores = scores + edge_bias
+        safe_mask = heavy_mask.clone()
+        empty = ~safe_mask.any(dim=1)
+        if empty.any():
+            safe_mask[empty, 0] = True
+        scores = scores.float().masked_fill(~safe_mask[:, None, None, :], -1e4)
+        attn = torch.softmax(scores, dim=-1).to(dtype=v.dtype)
+        attn = self.drop(attn)
+        out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(B, N, D)
+        out = self.drop(self.out_proj(out))
+        x = (x + out) * heavy_mask.to(dtype=x.dtype).unsqueeze(-1)
+        x = (x + self.ffn(x)) * heavy_mask.to(dtype=x.dtype).unsqueeze(-1)
+        return x
+
+
 class TaskReadoutHeads(nn.Module):
     """Exact readout heads shared identically by `fast_probe` and `llm_full` modes."""
 
@@ -3456,11 +3706,15 @@ class TaskReadoutHeads(nn.Module):
         d_hidden: int,
         d_atom: int,
         num_moleculeace_targets: int = 64,
+        d_aim_direct: int = 257,
+        fp2d_dim: int = FP2D_DIM,
         dropout: float = 0.1,
     ) -> None:
         super().__init__()
         self.d_hidden = int(d_hidden)
         self.d_atom = int(d_atom)
+        self.d_aim_direct = int(d_aim_direct)
+        self.fp2d_dim = int(fp2d_dim)
 
         def _mlp(out_dim: int) -> nn.Module:
             mid = min(max(d_hidden // 2, 128), 512)
@@ -3501,11 +3755,15 @@ class TaskReadoutHeads(nn.Module):
         # RegioSQM20 reactive site pointer head
         self.regiosqm_ptr = AtomPointerHead(d_query=d_hidden, d_atom=d_atom, d_proj=256)
 
-        # MoleculeACE potency regression: Target FiLM + zero-preserving LLM-gated local-cliff atom attention + per-target pKi bias
+        # MoleculeACE v2.2 Activity-Cliff Readout:
+        #   1) LLM + Signed Target-FiLM base predictor (predicts standardized z = (y - mu_t) / sigma_t)
+        #   2) Heavy-atom-only (Z > 1) 3D-RBF (0-12 A) relational cliff encoder + uncapped AIMNet2 + signed 4-head pooling
+        #   3) Discrete 2D ECFP4 + MACCS + MedChem signed Target-FiLM + per-target bilinear branch
+        #   4) Strictly zeroed molecular branches when `is_zeroed=True` (zero OOD DC offset!)
         n_ace_t = max(num_moleculeace_targets, 2)
         self.moleculeace_target_emb = nn.Embedding(n_ace_t, 64)
         self.moleculeace_target_bias = nn.Embedding(n_ace_t, 1)
-        nn.init.constant_(self.moleculeace_target_bias.weight, 7.0)  # ChEMBL pKi/pEC50 center
+        nn.init.zeros_(self.moleculeace_target_bias.weight)  # centered on standardized z = 0
         self.moleculeace_film = nn.Linear(64, d_hidden * 2)
         nn.init.zeros_(self.moleculeace_film.weight)
         nn.init.zeros_(self.moleculeace_film.bias)
@@ -3519,20 +3777,64 @@ class TaskReadoutHeads(nn.Module):
         self.moleculeace_q_norm = nn.Parameter(torch.ones(d_hidden))
         self.moleculeace_q_proj = nn.Linear(d_hidden, 128, bias=False)
         self.moleculeace_q_gate = nn.Linear(128, 128, bias=False)
+        # Signed Target-FiLM for 3D heavy-atom branch (can reverse substituent sign across receptors!)
         self.moleculeace_t_gate = nn.Linear(64, 128)
+        self.moleculeace_t_shift = nn.Linear(64, 128)
         self.moleculeace_atom_mlp = nn.Sequential(
             nn.LayerNorm(d_atom),
             nn.Linear(d_atom, 128),
             nn.GELU(),
             nn.Linear(128, 128),
         )
-        self.moleculeace_atom_attn = nn.Linear(128, 1, bias=False)
-        self.moleculeace_atom_out = nn.Sequential(
-            nn.Linear(128 * 3, 128, bias=False),
+        self.moleculeace_aim_proj = nn.Sequential(
+            nn.LayerNorm(self.d_aim_direct),
+            nn.Linear(self.d_aim_direct, 128),
             nn.GELU(),
-            nn.Linear(128, 1, bias=False),
+            nn.Linear(128, 128),
         )
-        self.moleculeace_atom_gamma = nn.Parameter(torch.tensor(0.25))
+        self.register_buffer(
+            "moleculeace_rbf_centers",
+            torch.linspace(0.75, 12.0, 16, dtype=torch.float32),
+            persistent=True,
+        )
+        self.moleculeace_rel_blocks = nn.ModuleList(
+            [
+                _HeavyAtomRBFCliffBlock(d_model=128, num_heads=4, num_rbf=16, dropout=max(dropout, 0.15))
+                for _ in range(2)
+            ]
+        )
+        # 4-head target-conditioned attention queries over heavy atoms
+        self.moleculeace_head_q = nn.Linear(64, 128)
+        self.moleculeace_atom_out = nn.Sequential(
+            nn.LayerNorm(128 * 3 + 64),
+            nn.Dropout(max(dropout, 0.15)),
+            nn.Linear(128 * 3 + 64, 128),
+            nn.GELU(),
+            nn.Linear(128, 1),
+        )
+        self.moleculeace_atom_gamma = nn.Parameter(torch.tensor(0.35))
+
+        # Discrete 2D Morgan ECFP4 + MACCS + MedChem branch (signed Target-FiLM + per-target bilinear)
+        self.moleculeace_fp_enc = nn.Sequential(
+            nn.Dropout(0.25),
+            nn.LayerNorm(self.fp2d_dim),
+            nn.Linear(self.fp2d_dim, 512),
+            nn.GELU(),
+            nn.Dropout(0.25),
+            nn.Linear(512, 256),
+            nn.LayerNorm(256),
+        )
+        self.moleculeace_fp_t_film = nn.Linear(64, 512)  # signed scale + shift
+        self.moleculeace_fp_t_bilinear = nn.Linear(64, 256)
+        self.moleculeace_fp_q_gate = nn.Linear(128, 1, bias=False)
+        self.moleculeace_fp_out = nn.Sequential(
+            nn.LayerNorm(256 + 64),
+            nn.Dropout(0.20),
+            nn.Linear(256 + 64, 128),
+            nn.GELU(),
+            nn.Linear(128, 1),
+        )
+        self.moleculeace_fp_gamma = nn.Parameter(torch.tensor(0.55))
 
     def predict_benchmark(
         self,
@@ -3541,6 +3843,11 @@ class TaskReadoutHeads(nn.Module):
         atom_states: Optional[torch.Tensor] = None,
         atom_mask: Optional[torch.Tensor] = None,
         target_ids: Optional[torch.Tensor] = None,
+        heavy_mask: Optional[torch.Tensor] = None,
+        aim_direct: Optional[torch.Tensor] = None,
+        coords: Optional[torch.Tensor] = None,
+        fp_2d: Optional[torch.Tensor] = None,
+        is_zeroed: bool = False,
     ) -> Dict[str, torch.Tensor]:
         bm = canonical_benchmark(benchmark)
         work_dtype = self.conformer_cls[0].weight.dtype
@@ -3588,23 +3895,78 @@ class TaskReadoutHeads(nn.Module):
             film_g, film_b = self.moleculeace_film(t_emb).chunk(2, dim=-1)
             h_mod = h_in * (1.0 + torch.tanh(film_g)) + film_b
             pred = self.moleculeace_reg(torch.cat([h_mod, t_emb], dim=-1)).squeeze(-1).float() + t_bias
-            if atom_states is not None and atom_mask is not None:
-                a_in = self.moleculeace_atom_mlp(atom_states.to(dtype=work_dtype))  # (B, N, 128)
+
+            if not is_zeroed:
                 h_f = h_in.float()
-                h_n = ((h_f * torch.rsqrt(h_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)) * self.moleculeace_q_norm.float()).to(dtype=work_dtype)
-                q0 = self.moleculeace_q_proj(h_n)  # exact 0 when h_in == 0
-                q_gate = torch.tanh(self.moleculeace_q_gate(q0)) * (1.0 + 0.5 * torch.tanh(self.moleculeace_t_gate(t_emb)))
-                a_cond = a_in * q_gate.unsqueeze(1)
-                m_f = atom_mask.to(dtype=a_cond.dtype).unsqueeze(-1)
-                a_masked = a_cond * m_f
-                # Attention + max + mean capture localized activity-cliff substituent flips!
-                attn_scores = self.moleculeace_atom_attn(a_cond).squeeze(-1).float().masked_fill(~atom_mask, -1e4)
-                attn_w = torch.softmax(attn_scores, dim=-1).to(dtype=a_cond.dtype).unsqueeze(-1)
-                a_attn = (a_cond * attn_w).sum(dim=1)
-                a_max = _masked_max(a_cond, atom_mask, dim=1)
-                a_mean = a_masked.sum(dim=1) / m_f.sum(dim=1).clamp_min(1.0)
-                atom_delta = self.moleculeace_atom_out(torch.cat([a_attn, a_max, a_mean], dim=-1)).squeeze(-1).float()
-                pred = pred + torch.tanh(self.moleculeace_atom_gamma).float() * atom_delta
+                has_h = (h_f.abs().amax(dim=-1) > 0).float()
+                h_n = (
+                    (h_f * torch.rsqrt(h_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6))
+                    * self.moleculeace_q_norm.float()
+                ).to(dtype=work_dtype)
+                q0 = self.moleculeace_q_proj(h_n)  # (B, 128), exact 0 when h_in == 0
+
+                # 1) 3D Heavy-Atom-Only RBF Relational + Uncapped AIMNet2 + Signed 4-Head Target Pooling
+                if atom_states is not None and atom_mask is not None:
+                    hmask = heavy_mask if heavy_mask is not None else atom_mask
+                    if hmask.shape[1] != atom_states.shape[1]:
+                        hmask = atom_mask
+                    a_feat = self.moleculeace_atom_mlp(atom_states.to(dtype=work_dtype))  # (B, N, 128)
+                    if aim_direct is not None and aim_direct.shape[1] == atom_states.shape[1]:
+                        aim_fit = _fit_last_dim(aim_direct.to(dtype=work_dtype), self.d_aim_direct)
+                        has_aim = (aim_fit.abs().amax(dim=(-1, -2), keepdim=True) > 0).to(dtype=work_dtype)
+                        a_feat = a_feat + has_aim * self.moleculeace_aim_proj(aim_fit)
+                    a_feat = a_feat * hmask.to(dtype=work_dtype).unsqueeze(-1)
+
+                    # Pairwise heavy-atom 3D distance RBF edge features (0-12 A)
+                    rbf_edges: Optional[torch.Tensor] = None
+                    if coords is not None and coords.shape[1] == atom_states.shape[1]:
+                        c_f = coords.float()
+                        dist = torch.cdist(c_f, c_f, p=2.0).clamp(0.0, 20.0)  # (B, N, N)
+                        centers = self.moleculeace_rbf_centers.to(device=c_f.device, dtype=torch.float32)
+                        rbf_edges = torch.exp(-((dist.unsqueeze(-1) - centers) / 0.9) ** 2).to(dtype=work_dtype)
+                        pair_m = (hmask[:, :, None] & hmask[:, None, :]).to(dtype=work_dtype).unsqueeze(-1)
+                        rbf_edges = rbf_edges * pair_m
+
+                    for blk in self.moleculeace_rel_blocks:
+                        a_feat = blk(a_feat, rbf_edges, hmask)
+
+                    # Signed Target-FiLM (can reverse substituent sign across receptors!) + LLM query modulation
+                    t_scale = 2.0 * torch.tanh(self.moleculeace_t_gate(t_emb))  # (-2, +2)
+                    t_shift = self.moleculeace_t_shift(t_emb)
+                    q_mod = 1.0 + 0.5 * torch.tanh(self.moleculeace_q_gate(q0))
+                    a_cond = (a_feat * t_scale.unsqueeze(1) + t_shift.unsqueeze(1)) * q_mod.unsqueeze(1)
+                    hm_f = hmask.to(dtype=a_cond.dtype).unsqueeze(-1)
+                    a_cond = a_cond * hm_f
+
+                    # 4-head target-conditioned attention pooling over heavy atoms
+                    B_sub, N_sub, _ = a_cond.shape
+                    hq = self.moleculeace_head_q(t_emb).view(B_sub, 4, 32)
+                    ak = a_cond.view(B_sub, N_sub, 4, 32)
+                    attn_logits = (ak * hq.unsqueeze(1)).sum(dim=-1) / math.sqrt(32.0)  # (B, N, 4)
+                    attn_logits = attn_logits.float().masked_fill(~hmask.unsqueeze(-1), -1e4)
+                    attn_w = torch.softmax(attn_logits, dim=1).to(dtype=a_cond.dtype)
+                    a_attn = (ak * attn_w.unsqueeze(-1)).sum(dim=1).reshape(B_sub, 128)
+                    a_max = _masked_max(a_cond, hmask, dim=1)
+                    a_mean = a_cond.sum(dim=1) / hm_f.sum(dim=1).clamp_min(1.0)
+                    atom_delta = self.moleculeace_atom_out(
+                        torch.cat([a_attn, a_max, a_mean, t_emb], dim=-1)
+                    ).squeeze(-1).float() * has_h
+                    pred = pred + torch.tanh(self.moleculeace_atom_gamma).float() * atom_delta
+
+                # 2) 2D Discrete ECFP4 + MACCS + MedChem Signed Target-FiLM + Per-Target Bilinear Branch
+                if fp_2d is not None:
+                    fp_in = _fit_last_dim(fp_2d.to(dtype=work_dtype), self.fp2d_dim)
+                    has_fp = (fp_in.abs().amax(dim=-1) > 0).float() * has_h
+                    if bool(has_fp.any().item()):
+                        fp_h = self.moleculeace_fp_enc(fp_in)  # (B, 256)
+                        fp_s, fp_b = self.moleculeace_fp_t_film(t_emb).chunk(2, dim=-1)
+                        fp_mod = fp_h * (2.0 * torch.tanh(fp_s)) + fp_b
+                        w_tgt = self.moleculeace_fp_t_bilinear(t_emb)  # (B, 256)
+                        bilinear_pred = (fp_h * w_tgt).sum(dim=-1).float() / 16.0
+                        mlp_pred = self.moleculeace_fp_out(torch.cat([fp_mod, t_emb], dim=-1)).squeeze(-1).float()
+                        q_fp_mod = 1.0 + 0.25 * torch.tanh(self.moleculeace_fp_q_gate(q0).squeeze(-1).float())
+                        fp_delta = (bilinear_pred + mlp_pred) * q_fp_mod * has_fp
+                        pred = pred + torch.tanh(self.moleculeace_fp_gamma).float() * fp_delta
             return {"pred": pred}
         raise ValueError(f"Unsupported benchmark {benchmark!r}")
 
@@ -3732,6 +4094,9 @@ class StandaloneChemProbe(nn.Module):
 
         g_sum = packet.global_summary if packet.global_summary is not None else _masked_mean(packet.level_2, packet.atom_mask, dim=1)
         pooled = self.global_fuse(torch.cat([cls_h, g_sum], dim=-1))
+        if packet.is_zeroed:
+            pooled = torch.zeros_like(pooled)
+            mol_a_h = torch.zeros_like(mol_a_h)
         return pooled, mol_a_h, mol_a_mask
 
 
@@ -3794,8 +4159,31 @@ def compute_task_loss_per_sample(
         return torch.where(has_pos, nll, torch.zeros_like(nll))
 
     if bm == "moleculeace":
+        pred = preds["pred"].float()
         y_reg = targets["y_reg"].float()
-        return F.smooth_l1_loss(preds["pred"], y_reg, beta=0.5, reduction="none")
+        # Wider Huber beta=1.5 keeps cliff outliers in quadratic MSE regime; 1.5x weight on cliff_mol==1
+        pt_loss = F.smooth_l1_loss(pred, y_reg, beta=1.5, reduction="none")
+        if "cliff_mols" in targets and targets["cliff_mols"] is not None:
+            cliff_w = 1.0 + 0.5 * (targets["cliff_mols"].float() > 0.5).float()
+            pt_loss = pt_loss * cliff_w
+        # Explicit within-batch same-target pairwise activity-cliff difference loss:
+        # forces f(m_i) - f(m_j) == y_i - y_j instead of collapsing both cliff partners to target mean!
+        tids = targets.get("target_ids")
+        if tids is not None and pred.shape[0] >= 2:
+            B_m = pred.shape[0]
+            same_tgt = (tids.unsqueeze(1) == tids.unsqueeze(0)) & (
+                ~torch.eye(B_m, device=pred.device, dtype=torch.bool)
+            )
+            if bool(same_tgt.any().item()):
+                diff_pred = pred.unsqueeze(1) - pred.unsqueeze(0)
+                diff_true = y_reg.unsqueeze(1) - y_reg.unsqueeze(0)
+                pair_err = F.smooth_l1_loss(diff_pred, diff_true, beta=1.5, reduction="none")
+                pair_w = (1.0 + diff_true.abs().clamp_max(3.0)) * same_tgt.float()
+                denom = pair_w.sum(dim=1)
+                has_pair = denom > 0.0
+                pair_loss = torch.where(has_pair, (pair_err * pair_w).sum(dim=1) / denom.clamp_min(1.0), torch.zeros_like(pt_loss))
+                pt_loss = pt_loss + 0.5 * pair_loss
+        return pt_loss
 
     raise ValueError(f"Unsupported benchmark {benchmark!r}")
 
@@ -3963,6 +4351,8 @@ class QuantumVisionLLM(nn.Module):
             d_hidden=self.d_hidden,
             d_atom=cfg.d_level,
             num_moleculeace_targets=cfg.num_moleculeace_targets,
+            d_aim_direct=int(cfg.feature_dims.aimnet_aim) + 1,
+            fp2d_dim=FP2D_DIM,
             dropout=cfg.dropout,
         )
         self.uncertainty_loss: Optional[MultiTaskUncertaintyLoss] = (
@@ -4838,8 +5228,21 @@ class QuantumVisionLLM(nn.Module):
                 if "target_ids" in targets_all and targets_all["target_ids"] is not None
                 else None
             )
+            hv_sub = packet.mol_a_heavy_mask[idx_t] if packet.mol_a_heavy_mask is not None else None
+            aim_sub = packet.mol_a_aim_direct[idx_t] if packet.mol_a_aim_direct is not None else None
+            crd_sub = packet.mol_a_coords[idx_t] if packet.mol_a_coords is not None else None
+            fp_sub = packet.mol_a_fp2d[idx_t] if packet.mol_a_fp2d is not None else None
             bm_preds = self.heads.predict_benchmark(
-                bm, h_sub, atom_states=a_sub, atom_mask=m_sub, target_ids=t_ids_sub
+                bm,
+                h_sub,
+                atom_states=a_sub,
+                atom_mask=m_sub,
+                target_ids=t_ids_sub,
+                heavy_mask=hv_sub,
+                aim_direct=aim_sub,
+                coords=crd_sub,
+                fp_2d=fp_sub,
+                is_zeroed=packet.is_zeroed,
             )
             preds_by_bm[bm] = {"indices": idx_list, **bm_preds}
 
