@@ -1,33 +1,35 @@
 # QuVis-Mol v2 / v2.1: Quantum-Vision SE(3) Chiral & Electronic Molecular Encoder for Frontier LLMs
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Thomasche69/quvis-mol-v2/blob/main/notebooks/QuVis_Mol_v2_Frontier_G4.ipynb)
-[![HuggingFace v2.1](https://img.shields.io/badge/%F0%9F%A4%97%20HF-QuVis--Mol%20v2.1%20(Qwen4--35B--A3B)-blue)](https://huggingface.co/Thomasche/quvis-mol-v2-qwen4-35b-a3b-v21)
-[![HuggingFace v2.0](https://img.shields.io/badge/%F0%9F%A4%97%20HF-QuVis--Mol%20v2.0%20(Qwen4--35B--A3B)-informational)](https://huggingface.co/Thomasche/quvis-mol-v2-qwen4-35b-a3b)
+[![HuggingFace Muse-Glimmer v2.1](https://img.shields.io/badge/%F0%9F%A4%97%20HF-QuVis--Mol%20v2.1%20(Muse--Glimmer--30B)-0D9488)](https://huggingface.co/Thomasche/quvis-mol-v21-muse-glimmer-1_5-30b)
+[![HuggingFace Qwen4 v2.1](https://img.shields.io/badge/%F0%9F%A4%97%20HF-QuVis--Mol%20v2.1%20(Qwen4--35B--A3B)-2563EB)](https://huggingface.co/Thomasche/quvis-mol-v2-qwen4-35b-a3b-v21)
+[![HuggingFace Qwen4 v2.0](https://img.shields.io/badge/%F0%9F%A4%97%20HF-QuVis--Mol%20v2.0%20(Qwen4--35B--A3B)-informational)](https://huggingface.co/Thomasche/quvis-mol-v2-qwen4-35b-a3b)
 
 **QuVis-Mol v2 / v2.1** connects frozen 3D quantum-mechanical and electronic-structure neural encoders (`MACE-OFF23` / `MACE-OMOL`, `PET-ρ-OMol25`, `AIMNet2`, `Uni-Mol2`) directly into late-2026 frontier LLMs via a **mathematically exact $SE(3)$-invariant, reflection-sensitive ($0o$) chiral scalarizer**, **Zero-Gated Residual Pareto Fusion**, and **Full-Attention-snapped `Chem-DeepStack`** residual injection.
 
-![QuVis-Mol v2 / v2.1 vs. Frontier Chemistry LLMs, VLMs & Physics Benchmarks](assets/quvis_mol_v2_frontier_benchmarks.png)
+![QuVis-Mol v2 / v2.1 (Qwen4-35B-A3B & Muse-Glimmer-1.5-30B) vs. Frontier Chemistry Benchmarks](assets/quvis_mol_v2_frontier_benchmarks.png)
 
 ---
 
-## Live Frontier Checkpoints & Results (`Qwen/Qwen4-35B-A3B`, 96 GB Colab G4)
+## Live Frontier Checkpoints & Results (Colab G4 96 GB — Two Distinct Frontier Families!)
 
-Both checkpoints were trained in pure **BF16** (with CPU-resident PLE n-gram table, ~66 GB VRAM on a single 96 GB GPU, only **53.35M trainable params = 0.098%** of 54.68B loaded params) and evaluated on **strict zero-leakage scaffold/fragment splits under zero-SMILES blind prompts**:
+All three live checkpoints were trained in pure **BF16** on a single 96 GB Colab G4 GPU and evaluated on **strict zero-leakage scaffold/fragment splits under zero-SMILES blind prompts**, proving **cross-architecture universality** across both **Sparse MoE + Gated DeltaNet + 4-stream Hyper-Connections + PLE** (`Qwen/Qwen4-35B-A3B`, layers `7, 19, 31`) and **Dense 30B 3:1 Sliding/Full Attention + Normed Embeddings + Softcapped Logits** (`meta-models/Muse-Glimmer-1.5-30B`, layers `7, 27, 43`):
 
-| Benchmark | QuVis-Mol v2.0 (`Stage 3`) | **QuVis-Mol v2.1 (`Stage 2 / Stage 3`)** | Frontier / Literature Reference† | Anti-Illusion (`Δ_zero`) |
-| :--- | :--- | :--- | :--- | :--- |
-| **3D Conformer ΔE** (`TorsionNet500`) | 97.39% Acc, `0.418 kcal/mol`, **100% blind gen** | **97.06% Acc**, **`0.368 kcal/mol` (S2)** / `0.399` (S3), **ρ = 0.9847**, **100% blind gen** | `ANI-2x` (`1.30`), `GFN2-xTB` (`0.73`), `MACE-OFF23-S` (`~0.50`), `AIMNet2` (`0.32`), `B97-3c` DFT (`0.29`) | **+50.0 pp** (gen drops 100% → 50%) |
-| **SeeChem-3D Stereochemistry** | **91.89% Acc** (`100% MCR`), **90.6% blind gen** | **89.19% Acc (S3)**, **89.1% blind gen** (`96.9–100% MCR`) | All $E(3)$ molecular LLMs (`Uni-Mol2`/`3D-MoLM`/`Mol-LLaMA`): **50% (0% MCR)**; `Qwen3-VL-32B` 2D VLM†: **25.6%** | **+40.6 pp** (gen drops 90.6% → 50%) |
-| **Axial Chirality ($P/M$)** | **87.65% Acc**, **92.19% blind gen (`96.9% MCR`)** | 84.12% Acc (S2), 85.9% blind gen | $E(3)$ molecular LLMs & non-isomeric SMILES: **50.0% (0% MCR)** | **+42.2 pp** (gen drops 92.2% → 50%) |
-| **Mirror Enantiomers ($R/S$)** | 85.50% Acc (**99.0% MCR**), 82.8% blind gen | **87.00% Acc (S2)** / 86.75% (S3) (`97.0% MCR`) | $E(3)$ molecular LLMs & non-isomeric SMILES: **50.0% (0% MCR)** | **+32.8 pp** (gen drops 82.8% → 50%) |
-| **RegioSQM20 Reactive Site** | **92.31% Top-1 / 97.44% Top-2** (zero-bypass `<atom_ptr>`) | 87.18% Top-1 / 94.87% Top-2 | `IBM RXN` (`76.3–85.0%`), `WLN` (`89.1%`), `RegioSQM20` GFN1-xTB (`90.7–92.7%`) | **+71.8 pp** (drops 92.3% → 20.5%) |
-| **QM9 Electronic** (scaffold, zero SMILES) | `0.530` Std MAE (`HOMO 0.388`, `LUMO 0.418`, `α 5.35`) | **`0.355` Std MAE (S2)** / `0.373` (S3): **`HOMO 0.259`**, **`LUMO 0.280` (S3)**, **`Gap 0.386 eV`**, **`α 2.865 Bohr³`** | `3D-MoLM` (`0.42 / 0.44 eV`), `2D-MoLM` (`0.78 / 0.47 / 0.39 eV`); specialist 110k GNNs (`~0.02–0.04 eV`) | `Δ_shuffle = +0.652` Std MAE |
-| **MoleculeACE Activity Cliffs** (6 targets) | `1.327` Cliff RMSE (`Δ_zero = +0.074`) | **`1.260` Pooled / `1.220` Mean-Tgt Cliff** (`Δ_zero = +0.144`, 2× causal lift) | Per-target tuned `SVM/RF + ECFP` (`~0.75–0.78`), `ChemBERTa`/GNNs (`~0.80–0.90+`) *(honest weak spot)* | **+0.144 RMSE** |
+| Benchmark | **Muse-Glimmer-1.5-30B v2.1** (`S2 / S3`) | **Qwen4-35B-A3B v2.1** (`S2 / S3`) | **Qwen4-35B-A3B v2.0** (`S3`) | Frontier / Literature Reference† | Anti-Illusion (`Δ_zero`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **3D Conformer ΔE** (`TorsionNet500`) | **97.22%** / `0.403 kcal/mol` (S2), **100% blind gen** | 97.06% / **`0.368 kcal/mol` (S2)**, **100% blind gen** | **97.39%** / `0.418 kcal/mol`, **100% blind gen** | `ANI-2x` (`1.30`), `GFN2-xTB` (`0.73`), `MACE-OFF23-S` (`~0.50`), `AIMNet2` (`0.32`), `B97-3c` DFT (`0.29`) | **+50.0 pp** (gen drops 100% → 50%) |
+| **RegioSQM20 Reactive Site** | **92.31% Top-1 / 97.44% Top-2** (S2 & S3, zero-bypass) | 87.18% Top-1 / 94.87% Top-2 | **92.31% Top-1 / 97.44% Top-2** | `IBM RXN` (`76.3–85.0%`), `WLN` (`89.1%`), `RegioSQM20` GFN1-xTB (`90.7–92.7%`) | **+71.8 pp** (drops 92.3% → 20.5%) |
+| **QM9 Electronic** (scaffold, zero SMILES) | `0.362` (S2) / `0.377` (S3): **`μ 0.712 D`**, **`LUMO 0.278 eV` (S3)**, `HOMO 0.277` | **`0.355` (S2)** / `0.373` (S3): **`HOMO 0.259`**, `LUMO 0.280`, **`Gap 0.386 eV`**, **`α 2.865 Bohr³`** | `0.530` (`HOMO 0.388`, `LUMO 0.418`) | `3D-MoLM` (`0.42 / 0.44 eV`), `2D-MoLM` (`0.78 / 0.47 / 0.39 eV`); 110k GNNs (`~0.02–0.04 eV`) | `Δ_shuffle = +0.652` Std MAE |
+| **SeeChem-3D Stereochemistry** | 85.14% (`91.9%` MCR), 82.8% blind gen (`96.9%` MCR) | 89.19% (S3), 89.1% blind gen (`96.9–100%` MCR) | **91.89%** (**100% MCR**), **90.6% blind gen** | All $E(3)$ molecular LLMs (`Uni-Mol2`/`3D-MoLM`/`Mol-LLaMA`): **50% (0% MCR)**; `Qwen3-VL-32B` 2D VLM†: **25.6%** | **+32.8 to +40.6 pp** |
+| **Axial Chirality ($P/M$)** | **86.47% head** / **87.50% blind gen** (S3) | 84.12% head / 85.9% blind gen | **87.65% head** / **92.19% blind gen (`96.9%` MCR)** | $E(3)$ molecular LLMs & non-isomeric SMILES: **50.0% (0% MCR)** | **+37.5 to +42.2 pp** |
+| **Mirror Enantiomers ($R/S$)** | 86.00% (`98.0%` MCR), **100% blind gen MCR** (S2) | **87.00%** (`97.0%` MCR) | 85.50% (**99.0% MCR**), 82.8% gen | $E(3)$ molecular LLMs & non-isomeric SMILES: **50.0% (0% MCR)** | **+31.3 to +36.0 pp** |
+| **MoleculeACE Activity Cliffs** (6 targets) | `1.284` Pooled / `1.240` Mean-Tgt (**`Δ_zero = +0.267`**!) | **`1.260` Pooled / `1.220` Mean-Tgt** (`Δ_zero = +0.144`) | `1.327` Pooled (`Δ_zero = +0.074`) | Per-target `SVM/RF+ECFP` (`~0.75–0.78`), `ChemBERTa`/GNNs (`~0.80–0.90+`) *(honest weak spot)* | **+0.144 to +0.267 RMSE** |
 
 *†Protocol note: External literature values use published protocols (direct MLIP/DFT total energies on full TorsionNet500, 2D-rendered VLM SeeChem benchmark, full 535-reaction RegioSQM20, PubChemQC/3D-MoIT splits for 3D-MoLM, and 30 per-target models for MoleculeACE). All QuVis-Mol metrics use zero-leakage Murcko scaffold / fragment splits with zero SMILES at test time and `use_raw_energy=False`.*
 
-- **v2.0 Checkpoint (best for Chirality / SeeChem-3D / RegioSQM, `cf_every=1`):** [`Thomasche/quvis-mol-v2-qwen4-35b-a3b`](https://huggingface.co/Thomasche/quvis-mol-v2-qwen4-35b-a3b)
-- **v2.1 High-ROI Checkpoint (best for Conformer ΔE / QM9 / Mirror / MoleculeACE, LLM-gated extensive QM9 + Stage-3 continuous SFT anchor `0.30`):** [`Thomasche/quvis-mol-v2-qwen4-35b-a3b-v21`](https://huggingface.co/Thomasche/quvis-mol-v2-qwen4-35b-a3b-v21)
+- **Muse-Glimmer-1.5-30B v2.1 (Dense 30B — new best QM9 `μ` & `LUMO`, `92.3%` RegioSQM, `100%` blind conformer gen & mirror-gen MCR, 2× MoleculeACE `Δ_zero`):** [`Thomasche/quvis-mol-v21-muse-glimmer-1_5-30b`](https://huggingface.co/Thomasche/quvis-mol-v21-muse-glimmer-1_5-30b)
+- **Qwen4-35B-A3B v2.1 High-ROI (MoE — best Conformer ΔE `0.368 kcal/mol`, QM9 Std MAE `0.355` / HOMO `0.259 eV`, Mirror `87.0%`, MoleculeACE `1.220`):** [`Thomasche/quvis-mol-v2-qwen4-35b-a3b-v21`](https://huggingface.co/Thomasche/quvis-mol-v2-qwen4-35b-a3b-v21)
+- **Qwen4-35B-A3B v2.0 Companion (`cf_every=1` — best SeeChem-3D `91.9%`, Axial `92.2%` gen, tied `92.3%` RegioSQM):** [`Thomasche/quvis-mol-v2-qwen4-35b-a3b`](https://huggingface.co/Thomasche/quvis-mol-v2-qwen4-35b-a3b)
 
 ---
 
